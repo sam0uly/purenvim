@@ -1,10 +1,39 @@
 local M = {}
 
+local function augment_path()
+  local home = vim.uv.os_homedir() or ""
+  local extra = {
+    vim.fn.stdpath("data") .. "/mason/bin",
+    home .. "/.local/share/nvim/mason/bin",
+    home .. "/go/bin",
+    home .. "/.cargo/bin",
+    home .. "/.bun/bin",
+    home .. "/.local/bin",
+  }
+  local current = vim.env.PATH or ""
+  local seen = {}
+  for part in current:gmatch("[^:]+") do
+    seen[part] = true
+  end
+  local added = {}
+  for _, dir in ipairs(extra) do
+    if dir ~= "" and not seen[dir] and vim.fn.isdirectory(dir) == 1 then
+      seen[dir] = true
+      added[#added + 1] = dir
+    end
+  end
+  if #added > 0 then
+    vim.env.PATH = current .. ":" .. table.concat(added, ":")
+  end
+end
+
 function M.setup()
   vim.g.mapleader = " "
   vim.g.maplocalleader = " "
   vim.g.loaded_netrw = 1
   vim.g.loaded_netrwPlugin = 1
+
+  augment_path()
 
   vim.opt.termguicolors = true
   vim.opt.ambiwidth = "single"
@@ -22,8 +51,10 @@ function M.setup()
   vim.opt.mouse = "a"
   vim.opt.mousescroll = "ver:3,hor:6"
   vim.opt.breakindent = true
+  vim.opt.conceallevel = 2
   vim.opt.showmode = false
-  vim.opt.showcmd = false
+  vim.opt.showcmd = true
+  vim.opt.showcmdloc = "statusline"
   vim.opt.cmdheight = 0
   vim.opt.laststatus = 3
   vim.opt.showtabline = 2
@@ -35,7 +66,6 @@ function M.setup()
   vim.opt.infercase = true
   vim.opt.hlsearch = true
   vim.opt.incsearch = true
-  vim.opt.gdefault = true
   vim.opt.splitright = true
   vim.opt.splitbelow = true
   vim.opt.splitkeep = "screen"
@@ -46,10 +76,10 @@ function M.setup()
   vim.opt.completeopt = "menu,menuone,noselect,fuzzy,popup"
   vim.opt.wildmode = "longest:full,full"
   vim.opt.wildoptions = "pum"
-  vim.opt.updatetime = 250
+  vim.opt.updatetime = 200
   vim.opt.timeout = true
   vim.opt.timeoutlen = 350
-  vim.opt.ttimeoutlen = 40
+  vim.opt.ttimeoutlen = 30
   vim.opt.undofile = true
   vim.opt.undolevels = 10000
   vim.opt.swapfile = false
@@ -68,7 +98,6 @@ function M.setup()
   vim.opt.list = true
   vim.opt.listchars = {
     tab = "  ",
-    leadmultispace = "│ ",
     trail = "·",
     nbsp = "␣",
     extends = "›",
@@ -87,6 +116,8 @@ function M.setup()
     foldopen = "▾",
     foldclose = "▸",
     diff = "╱",
+    stl = "╱",
+    stlnc = "╱",
     msgsep = " ",
   }
   vim.opt.foldmethod = "indent"
@@ -99,7 +130,7 @@ function M.setup()
   vim.opt.clipboard = "unnamedplus"
   vim.opt.virtualedit = "block"
   vim.opt.formatoptions:remove({ "o", "r" })
-  vim.opt.sessionoptions = "buffers,curdir,folds,help,tabpages,winsize,terminal"
+  vim.opt.sessionoptions = "buffers,curdir,folds,help,tabpages,winsize,terminal,globals"
   vim.opt.diffopt:append({ "linematch:60", "algorithm:histogram" })
   vim.opt.guicursor = table.concat({
     "n-v-c:block-CharmCursor",
@@ -107,7 +138,7 @@ function M.setup()
     "r-cr-o:hor20-CharmReplaceCursor",
   }, ",")
   vim.opt.title = true
-  vim.opt.titlestring = "neovim · %t"
+  vim.opt.titlestring = "charm · %t"
 end
 
 return M

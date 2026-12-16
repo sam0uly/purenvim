@@ -90,17 +90,24 @@ function M.score(needle, hay)
   if needle == nil or needle == "" then
     return 1, {}
   end
-  local n, h = needle:lower(), hay:lower()
+  local nchars = M.chars(tostring(needle):lower())
+  local hchars = M.chars(tostring(hay):lower())
+  local nlen, hlen = #nchars, #hchars
+  if nlen == 0 then
+    return 1, {}
+  end
+  if nlen > hlen then
+    return nil
+  end
   local positions = {}
   local ni, hi = 1, 1
-  local nlen, hlen = #n, #h
   local sc, consec = 0, 0
   while ni <= nlen and hi <= hlen do
-    if n:sub(ni, ni) == h:sub(hi, hi) then
+    if nchars[ni] == hchars[hi] then
       positions[#positions + 1] = hi
       consec = consec + 1
       sc = sc + 8 + consec * 4
-      local prev = hi > 1 and h:sub(hi - 1, hi - 1) or ""
+      local prev = hi > 1 and hchars[hi - 1] or ""
       if hi == 1 or prev:match("[^%w]") then
         sc = sc + 6
       end
@@ -116,12 +123,12 @@ function M.score(needle, hay)
   return sc - (hlen - nlen) * 0.15, positions
 end
 
-function M.relpath(path)
+function M.relpath(path, base)
   path = path or ""
   if path == "" then
     return ""
   end
-  local cwd = vim.fn.getcwd()
+  local cwd = base or vim.fn.getcwd()
   if cwd:sub(-1) ~= "/" then
     cwd = cwd .. "/"
   end
@@ -129,6 +136,32 @@ function M.relpath(path)
     return path:sub(#cwd + 1)
   end
   return vim.fn.fnamemodify(path, ":~:.")
+end
+
+function M.relative_time(ts)
+  ts = tonumber(ts)
+  if not ts or ts <= 0 then
+    return ""
+  end
+  local diff = math.max(0, os.time() - ts)
+  if diff < 60 then
+    return "just now"
+  elseif diff < 3600 then
+    local m = math.floor(diff / 60)
+    return m .. "m ago"
+  elseif diff < 86400 then
+    local h = math.floor(diff / 3600)
+    return h .. "h ago"
+  elseif diff < 86400 * 30 then
+    local d = math.floor(diff / 86400)
+    return d .. "d ago"
+  elseif diff < 86400 * 365 then
+    local mo = math.floor(diff / (86400 * 30))
+    return mo .. "mo ago"
+  else
+    local y = math.floor(diff / (86400 * 365))
+    return y .. "y ago"
+  end
 end
 
 function M.read_json(path)

@@ -1,3 +1,5 @@
+local util = require("charm.core.util")
+
 local M = {}
 
 local data = {
@@ -12,10 +14,46 @@ local data = {
     question = nil,
     messages = {},
   },
-  ui = { zen = false },
+  lsp = {
+    inlay_hints = false,
+    diagnostics = true,
+  },
+  edit = {
+    format_on_save = true,
+  },
+  explorer = {
+    show_hidden = false,
+    width = 34,
+  },
+  ui = {
+    zen = false,
+    blame = false,
+    glamour = true,
+    wrap = false,
+    relativenumber = true,
+    cmdline_style = "flat",
+  },
+}
+
+local PERSISTED_KEYS = {
+  "lsp.inlay_hints",
+  "lsp.diagnostics",
+  "edit.format_on_save",
+  "explorer.show_hidden",
+  "explorer.width",
+  "ui.blame",
+  "ui.glamour",
+  "ui.wrap",
+  "ui.relativenumber",
+  "ui.cmdline_style",
 }
 
 local subs = {}
+local loading = false
+
+local function prefs_path()
+  return util.data_dir() .. "/prefs.json"
+end
 
 local function walk(key, create)
   local cur = data
@@ -37,6 +75,40 @@ local function walk(key, create)
     cur = cur[part]
   end
   return cur, parts[#parts]
+end
+
+local function is_persisted(key)
+  for _, k in ipairs(PERSISTED_KEYS) do
+    if k == key then
+      return true
+    end
+  end
+  return false
+end
+
+function M.save_prefs()
+  if loading then
+    return
+  end
+  local out = {}
+  for _, key in ipairs(PERSISTED_KEYS) do
+    out[key] = M.get(key)
+  end
+  util.write_json(prefs_path(), out)
+end
+
+function M.load_prefs()
+  local saved = util.read_json(prefs_path())
+  if type(saved) ~= "table" then
+    return
+  end
+  loading = true
+  for _, key in ipairs(PERSISTED_KEYS) do
+    if saved[key] ~= nil then
+      M.set(key, saved[key])
+    end
+  end
+  loading = false
 end
 
 function M.get(key)
@@ -63,11 +135,20 @@ function M.set(key, value)
     return
   end
   parent[last] = value
+  if not loading and is_persisted(key) then
+    M.save_prefs()
+  end
   for _, sub in ipairs(subs) do
     if sub.prefix == "*" or key == sub.prefix or key:sub(1, #sub.prefix + 1) == sub.prefix .. "." then
       pcall(sub.fn, key, value, old)
     end
   end
+end
+
+function M.toggle(key)
+  local next_val = not (M.get(key) == true)
+  M.set(key, next_val)
+  return next_val
 end
 
 function M.patch(key, value)
