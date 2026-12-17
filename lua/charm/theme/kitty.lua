@@ -439,9 +439,14 @@ local function convert_async(svg_name, svg_path, png_path, on_ready)
   local tmp_path = png_path .. ".tmp." .. tostring(vim.fn.getpid())
   local cmd
   if conv == "rsvg-convert" then
-    cmd = { "rsvg-convert", "-w", "64", "-h", "64", svg_path, "-o", tmp_path }
+    cmd = { "rsvg-convert", "-w", "20", "-h", "20", svg_path, "-o", tmp_path }
   else
-    cmd = { "magick", "-background", "none", "-density", "256", svg_path, "-resize", "64x64", "-depth", "8", "PNG32:" .. tmp_path }
+    cmd = {
+      "magick", "-background", "none", "-density", "256",
+      svg_path, "-resize", "20x20",
+      "-gravity", "center", "-extent", "40x28",
+      "-depth", "8", "PNG32:" .. tmp_path,
+    }
   end
 
   vim.system(cmd, { text = false }, function(res)

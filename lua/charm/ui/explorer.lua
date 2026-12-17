@@ -15,6 +15,7 @@ local view = {
 }
 
 local ns = vim.api.nvim_create_namespace("charm_explorer")
+local rail_ns = vim.api.nvim_create_namespace("charm_explorer_rail")
 local hover_ns = vim.api.nvim_create_namespace("charm_explorer_hover")
 local rail_id = 1
 local hover_lnum = nil
@@ -221,7 +222,8 @@ local function rail()
     return
   end
   local lnum = vim.api.nvim_win_get_cursor(view.win)[1]
-  pcall(vim.api.nvim_buf_set_extmark, view.buf, ns, lnum - 1, 0, {
+  vim.api.nvim_buf_clear_namespace(view.buf, rail_ns, 0, -1)
+  pcall(vim.api.nvim_buf_set_extmark, view.buf, rail_ns, lnum - 1, 0, {
     virt_text = { { "▌", "CharmRail" } },
     virt_text_pos = "overlay",
     id = rail_id,
@@ -974,7 +976,6 @@ function M.open(root)
       if not is_open() then
         return
       end
-      pcall(vim.api.nvim_buf_del_extmark, view.buf, ns, rail_id)
       rail()
     end,
   })
