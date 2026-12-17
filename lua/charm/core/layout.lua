@@ -8,6 +8,7 @@ local PANEL_FT = {
   charm_crush_input = true,
   charm_runner = true,
   charm_dap = true,
+  charm_browser = true,
   charm_help = true,
   qf = true,
   help = true,
