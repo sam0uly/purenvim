@@ -33,10 +33,10 @@ local function show_hidden()
 end
 
 local function is_open()
-  return view.win ~= nil
-    and vim.api.nvim_win_is_valid(view.win)
-    and view.buf ~= nil
-    and vim.api.nvim_buf_is_valid(view.buf)
+  if not (view.win ~= nil and vim.api.nvim_win_is_valid(view.win) and view.buf ~= nil and vim.api.nvim_buf_is_valid(view.buf)) then
+    return false
+  end
+  return vim.api.nvim_win_get_tabpage(view.win) == vim.api.nvim_get_current_tabpage()
 end
 
 local function current_file_path()
@@ -281,6 +281,7 @@ paint = function(focus_path)
   local offset = view.header_lines
   for i, row in ipairs(view.rows) do
     local line_idx = i + offset
+    -- Always use explicit 3-space nesting per depth level (matches 2-cell icon + 1 space)
     local indent = string.rep("   ", row.depth)
     local ic = row.dir and icons.for_dir(row.name, row.open) or icons.for_path(row.path)
     local kic = ic.svg and kitty.get(ic.svg, schedule_repaint) or nil
@@ -831,10 +832,12 @@ function M.open(root)
   view.buf = buf
   paint()
   vim.wo[win].cursorline = true
+  pcall(vim.cmd.redrawtabline)
 
   vim.defer_fn(function()
     if is_open() then
       paint()
+      pcall(vim.cmd.redrawtabline)
     end
   end, 60)
 
@@ -992,6 +995,9 @@ function M.open(root)
       if view.buf == buf then
         view.win = nil
         view.buf = nil
+        vim.schedule(function()
+          pcall(vim.cmd.redrawtabline)
+        end)
       end
     end,
   })
@@ -1050,11 +1056,52 @@ charm_state.on("git", function()
   end
 end)
 
-charm_state.on("explorer", function()
+charm_state.on("explorer", function(_, val)
   if is_open() then
+    local w = charm_state.get("explorer.width")
+    if type(w) == "number" and w >= 18 and w <= 80 then
+      pcall(vim.api.nvim_win_set_width, view.win, w)
+    end
     rebuild()
+    pcall(vim.cmd.redrawtabline)
   end
 end)
+
+vim.api.nvim_create_autocmd("DirChanged", {
+  group = au_group,
+  callback = function()
+    local next_cwd = norm(vim.fn.getcwd())
+    if next_cwd ~= "" and next_cwd ~= view.cwd then
+      view.cwd = next_cwd
+      expanded = {}
+      view.filter = nil
+      if is_open() then
+        rebuild()
+        pcall(vim.cmd.redrawtabline)
+      end
+    end
+  end,
+})
+
+vim.api.nvim_create_autocmd("TabEnter", {
+  group = au_group,
+  callback = function()
+    pcall(vim.cmd.redrawtabline)
+  end,
+})
+
+vim.api.nvim_create_autocmd("WinClosed", {
+  group = au_group,
+  callback = function(ev)
+    if view.win and tostring(view.win) == tostring(ev.match) then
+      view.win = nil
+      view.buf = nil
+      vim.schedule(function()
+        pcall(vim.cmd.redrawtabline)
+      end)
+    end
+  end,
+})
 
 vim.api.nvim_create_autocmd("DiagnosticChanged", {
   group = au_group,
