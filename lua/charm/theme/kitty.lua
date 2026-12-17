@@ -608,8 +608,10 @@ function M.clear()
 end
 
 local retransmit_timer = nil
+local last_retransmit_ms = 0
+local last_activity_ms = 0
 
-function M.retransmit_active()
+function M.retransmit_active(force_mode_redraw)
   if not M.supported() then
     return
   end
@@ -636,12 +638,21 @@ function M.retransmit_active()
       sent = true
     end
   end
+  last_retransmit_ms = vim.uv.now()
   if sent then
-    schedule_redraw()
+    if force_mode_redraw then
+      vim.schedule(function()
+        pcall(vim.cmd, "mode")
+        pcall(vim.cmd.redrawtabline)
+        pcall(vim.cmd, "redraw!")
+      end)
+    else
+      schedule_redraw()
+    end
   end
 end
 
-local function schedule_retransmit()
+local function schedule_retransmit(force_mode_redraw)
   if not M.supported() then
     return
   end
@@ -654,7 +665,9 @@ local function schedule_retransmit()
   end
   local t = vim.uv.new_timer()
   if not t then
-    vim.schedule(M.retransmit_active)
+    vim.schedule(function()
+      M.retransmit_active(force_mode_redraw)
+    end)
     return
   end
   retransmit_timer = t
@@ -666,8 +679,24 @@ local function schedule_retransmit()
       end)
       retransmit_timer = nil
     end
-    vim.schedule(M.retransmit_active)
+    vim.schedule(function()
+      M.retransmit_active(force_mode_redraw)
+    end)
   end)
+end
+
+local function on_return_activity()
+  if not M.supported() then
+    return
+  end
+  local now = vim.uv.now()
+  local idle_gap = now - last_activity_ms
+  last_activity_ms = now
+  -- When returning after >= 1.5s away (workspace/tab/pane switch in tmux, tuios, rex
+  -- where FocusGained may not fire), immediately re-transmit all active icons & images.
+  if idle_gap >= 1500 and (now - last_retransmit_ms) >= 1500 then
+    schedule_retransmit(true)
+  end
 end
 
 local group = vim.api.nvim_create_augroup("charm_kitty_graphics", { clear = true })
@@ -686,12 +715,82 @@ end
 vim.api.nvim_create_autocmd({ "FocusGained", "VimResume", "VimResized" }, {
   group = group,
   callback = function()
-    schedule_retransmit()
+    schedule_retransmit(true)
   end,
 })
 
+vim.api.nvim_create_autocmd({ "CursorMoved", "WinEnter", "BufEnter", "TabEnter" }, {
+  group = group,
+  callback = on_return_activity,
+})
+
+-- Periodic lightweight keep-alive re-transmit when running inside a multiplexer
+-- (tmux / tuios / rex) where workspace switches don't notify Neovim at all.
+local keepalive_timer = nil
+local function start_multiplexer_keepalive()
+  if keepalive_timer or not M.supported() then
+    return
+  end
+  local in_mux = (vim.env.TMUX and vim.env.TMUX ~= "")
+    or (vim.env.ZELLIJ and vim.env.ZELLIJ ~= "")
+    or (vim.env.TUIOS and vim.env.TUIOS ~= "")
+    or (vim.env.REX and vim.env.REX ~= "")
+    or ((vim.env.TERM or ""):find("tmux", 1, true) ~= nil)
+    or ((vim.env.TERM or ""):find("screen", 1, true) ~= nil)
+  -- Always run a gentle 3s keepalive when any Kitty images are active, since
+  -- modern multiplexers (tuios.dev, rex) don't always set a recognizable env var.
+  local interval = in_mux and 2000 or 3500
+  local t = vim.uv.new_timer()
+  if not t then
+    return
+  end
+  keepalive_timer = t
+  t:start(interval, interval, function()
+    vim.schedule(function()
+      if not M.supported() then
+        return
+      end
+      if next(transmitted) == nil and next(dyn_meta) == nil then
+        return
+      end
+      -- Silently re-send compact t=f placement metadata without disturbing cursor/mode
+      for _, entry in pairs(transmitted) do
+        if entry.png_path and png_ready(entry.png_path) then
+          local seq = string.format("\27_Ga=T,f=100,t=f,U=1,i=%d,c=2,r=1,q=2;%s\27\\", entry.id, b64(entry.png_path))
+          ui_send(seq)
+        end
+      end
+      for id, meta in pairs(dyn_meta) do
+        if meta.png_path and vim.fn.filereadable(meta.png_path) == 1 then
+          local seq = string.format(
+            "\27_Ga=T,f=100,t=f,U=1,i=%d,c=%d,r=%d,q=2;%s\27\\",
+            id,
+            meta.cols,
+            meta.rows,
+            b64(meta.png_path)
+          )
+          ui_send(seq)
+        end
+      end
+    end)
+  end)
+end
+
+vim.api.nvim_create_autocmd("UIEnter", {
+  group = group,
+  callback = start_multiplexer_keepalive,
+})
+if util.has_ui() then
+  start_multiplexer_keepalive()
+end
+
+vim.keymap.set("n", "<C-l>", function()
+  M.retransmit_active(true)
+  vim.cmd("nohlsearch")
+end, { silent = true, desc = "redraw screen and kitty graphics" })
+
 vim.api.nvim_create_user_command("CharmRedrawIcons", function()
-  M.retransmit_active()
+  M.retransmit_active(true)
 end, {})
 
 vim.api.nvim_create_autocmd("ColorScheme", {
