@@ -339,68 +339,38 @@ function M.apply()
   hl("diffLine", { fg = s.info, bg = s.bg_alt })
   hl("diffIndexLine", { fg = s.fg_muted })
 
-  -- Crayon syntax & diff highlight groups (exact CharmTone Panther / Tigra Blanca mapping)
-  if s.light then
-    hl("CrayonKeyword", { fg = t.sardine })
-    hl("CrayonKeywordControl", { fg = t.sardine })
-    hl("CrayonType", { fg = t.anchovy })
-    hl("CrayonFunction", { fg = t.zinc })
-    hl("CrayonMethod", { fg = t.zinc })
-    hl("CrayonString", { fg = t.pom })
-    hl("CrayonEscape", { fg = t.guac })
-    hl("CrayonNumber", { fg = t.gator })
-    hl("CrayonConstant", { fg = t.zinc })
-    hl("CrayonBoolean", { fg = t.sardine })
-    hl("CrayonKey", { fg = t.anchovy })
-    hl("CrayonTag", { fg = t.macaron })
-    hl("CrayonComment", { fg = t.iron, italic = true })
-    hl("CrayonDoc", { fg = t.iron, italic = true })
-    hl("CrayonOperator", { fg = t.oyster })
-    hl("CrayonPunct", { fg = t.oyster })
-    hl("CrayonDirective", { fg = t.sardine })
-    hl("CrayonPreproc", { fg = t.sardine })
-    hl("CrayonAttribute", { fg = t.macaron })
-    hl("CrayonBuiltin", { fg = t.zinc })
-    hl("CrayonHeading", { fg = t.sardine, bold = true })
-    hl("CrayonMacro", { fg = t.zinc })
-    hl("CrayonLabel", { fg = t.macaron })
-    hl("CrayonRegex", { fg = t.pom })
-    hl("CrayonProperty", { fg = t.anchovy })
-    hl("CrayonVariable", { fg = s.fg })
-    hl("CrayonNamespace", { fg = t.anchovy })
-    hl("CrayonLink", { fg = t.zinc, underline = true })
-  else
-    hl("CrayonKeyword", { fg = t.malibu })
-    hl("CrayonKeywordControl", { fg = t.malibu })
-    hl("CrayonType", { fg = t.guppy })
-    hl("CrayonFunction", { fg = t.guac })
-    hl("CrayonMethod", { fg = t.guac })
-    hl("CrayonString", { fg = t.cumin })
-    hl("CrayonEscape", { fg = t.bok })
-    hl("CrayonNumber", { fg = t.julep })
-    hl("CrayonConstant", { fg = t.bok })
-    hl("CrayonBoolean", { fg = t.malibu })
-    hl("CrayonKey", { fg = t.hazy })
-    hl("CrayonTag", { fg = t.mauve })
-    hl("CrayonComment", { fg = t.oyster, italic = true })
-    hl("CrayonDoc", { fg = t.oyster, italic = true })
-    hl("CrayonOperator", { fg = t.salmon })
-    hl("CrayonPunct", { fg = t.zest })
-    hl("CrayonDirective", { fg = t.malibu })
-    hl("CrayonPreproc", { fg = t.malibu })
-    hl("CrayonAttribute", { fg = t.mauve })
-    hl("CrayonBuiltin", { fg = t.guac })
-    hl("CrayonHeading", { fg = t.malibu, bold = true })
-    hl("CrayonMacro", { fg = t.guac })
-    hl("CrayonLabel", { fg = t.mauve })
-    hl("CrayonRegex", { fg = t.cumin })
-    hl("CrayonProperty", { fg = t.hazy })
-    hl("CrayonVariable", { fg = s.fg })
-    hl("CrayonNamespace", { fg = t.hazy })
-    hl("CrayonLink", { fg = t.zinc, underline = true })
-  end
+  -- Crayon syntax & diff highlight groups (derived from active theme semantic palette)
+  hl("CrayonKeyword", { fg = s.keyword, bold = true })
+  hl("CrayonKeywordControl", { fg = s.keyword, bold = true })
+  hl("CrayonType", { fg = s.type })
+  hl("CrayonFunction", { fg = s.func })
+  hl("CrayonMethod", { fg = s.func })
+  hl("CrayonString", { fg = s.string })
+  hl("CrayonEscape", { fg = s.accent })
+  hl("CrayonNumber", { fg = s.number })
+  hl("CrayonConstant", { fg = s.constant })
+  hl("CrayonBoolean", { fg = s.keyword })
+  hl("CrayonKey", { fg = s.focus })
+  hl("CrayonTag", { fg = s.tag })
+  hl("CrayonComment", { fg = s.comment, italic = true })
+  hl("CrayonDoc", { fg = s.comment, italic = true })
+  hl("CrayonOperator", { fg = s.operator })
+  hl("CrayonPunct", { fg = s.punct })
+  hl("CrayonDirective", { fg = s.attention })
+  hl("CrayonPreproc", { fg = s.attention })
+  hl("CrayonAttribute", { fg = s.tag })
+  hl("CrayonBuiltin", { fg = s.accent })
+  hl("CrayonHeading", { fg = s.info, bold = true })
+  hl("CrayonMacro", { fg = s.attention })
+  hl("CrayonLabel", { fg = s.tag })
+  hl("CrayonRegex", { fg = s.string })
+  hl("CrayonProperty", { fg = s.focus })
+  hl("CrayonVariable", { fg = s.fg })
+  hl("CrayonNamespace", { fg = s.operator })
+  hl("CrayonLink", { fg = s.accent, underline = true })
+
   hl("CrayonDiffAdd", { fg = s.success, bg = s.add_bg })
-  hl("CrayonDiffDel", { fg = s.light and t.pom or t.salmon, bg = s.del_bg })
+  hl("CrayonDiffDel", { fg = s.destructive, bg = s.del_bg })
   hl("CrayonDiffHunk", { fg = s.info, bg = s.bg_alt })
   hl("CrayonDiffHeader", { fg = s.focus, bold = true, bg = s.bg_alt })
 
@@ -585,13 +555,26 @@ function M.toggle()
   M.set(cur.light and "charmtone" or "charmtone-light")
 end
 
+function M.preview(variant)
+  local themes = require("charm.theme.themes")
+  if type(variant) ~= "string" or not themes.get(variant) then
+    return
+  end
+  local s = palette.semantic(variant)
+  vim.g.charm_theme = s.name
+  vim.g.charm_light = s.light == true
+  M.apply()
+  pcall(vim.cmd, "redraw!")
+end
+
 function M.pick()
   local themes = require("charm.theme.themes")
   local items = {}
-  local cur = palette.current().name
+  local original = palette.current().name
+  local applied = false
   for _, entry in ipairs(themes.list()) do
     local mode_tag = entry.light and "light" or "dark"
-    local active_tag = entry.name == cur and " · active" or ""
+    local active_tag = entry.name == original and " · active" or ""
     items[#items + 1] = {
       text = entry.name,
       sub = entry.label .. " · " .. mode_tag .. active_tag,
@@ -602,8 +585,21 @@ function M.pick()
     title = "Themes",
     items = items,
     preview = false,
+    on_move = function(item)
+      if item and item.variant then
+        M.preview(item.variant)
+      end
+    end,
     on_select = function(item)
-      M.set(item.variant)
+      applied = true
+      if item and item.variant then
+        M.set(item.variant)
+      end
+    end,
+    on_close = function(res)
+      if not applied and (not res or not res.item) then
+        M.preview(original)
+      end
     end,
   })
 end
