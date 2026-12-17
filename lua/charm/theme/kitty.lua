@@ -98,6 +98,17 @@ local next_id = 100
 local next_dyn_id = 100000
 local name_to_id = {}
 local dyn_ids = {} -- [id] = "CharmKittyDyn<id>"
+local dyn_meta = {} -- [id] = { png_path = ..., cols = ..., rows = ... }
+
+local function ui_send(seq)
+  if type(seq) ~= "string" or seq == "" then
+    return
+  end
+  if vim.env.TMUX and vim.env.TMUX ~= "" then
+    seq = "\27Ptmux;" .. seq:gsub("\27", "\27\27") .. "\27\\"
+  end
+  pcall(vim.api.nvim_ui_send, seq)
+end
 local transmitted = {} -- [svg_name] = { id = n, hl = "CharmKittyIcon<id>", hl_sel = "CharmKittyIcon<id>Sel" }
 local converting = {} -- [svg_name] = { callbacks = { fn, ... } }
 local missing_svg = {} -- [svg_name] = true
@@ -214,6 +225,7 @@ function M.transmit_png(id, png_path, cols, rows)
   cols = math.max(1, math.floor(tonumber(cols) or 1))
   rows = math.max(1, math.floor(tonumber(rows) or 1))
   local hl = ensure_dyn_hl(id)
+  dyn_meta[id] = { png_path = png_path, cols = cols, rows = rows }
   if M.supported() and type(png_path) == "string" and png_path ~= "" then
     local payload = b64(png_path)
     local seq = string.format(
@@ -223,7 +235,7 @@ function M.transmit_png(id, png_path, cols, rows)
       rows,
       payload
     )
-    pcall(vim.api.nvim_ui_send, seq)
+    ui_send(seq)
   end
   return hl
 end
@@ -234,8 +246,9 @@ function M.delete_image(id)
     return
   end
   dyn_ids[id] = nil
+  dyn_meta[id] = nil
   if M.supported() then
-    pcall(vim.api.nvim_ui_send, string.format("\27_Ga=d,d=I,i=%d,q=2\27\\", id))
+    ui_send(string.format("\27_Ga=d,d=I,i=%d,q=2\27\\", id))
   end
 end
 
@@ -411,8 +424,8 @@ local function transmit(svg_name, png_path)
   -- Use compact t=f (~110 bytes) so individual icon transmissions never hit PTY/APC limits
   local payload = b64(png_path)
   local seq = string.format("\27_Ga=T,f=100,t=f,U=1,i=%d,c=2,r=1,q=2;%s\27\\", id, payload)
-  pcall(vim.api.nvim_ui_send, seq)
-  local entry = { id = id, hl = hl, hl_sel = hl_sel }
+  ui_send(seq)
+  local entry = { id = id, hl = hl, hl_sel = hl_sel, png_path = png_path }
   transmitted[svg_name] = entry
   return entry
 end
@@ -587,10 +600,74 @@ end
 
 function M.clear()
   if M.supported() and (next(transmitted) ~= nil or next(dyn_ids) ~= nil) then
-    pcall(vim.api.nvim_ui_send, "\27_Ga=d,d=A,q=2\27\\")
+    ui_send("\27_Ga=d,d=A,q=2\27\\")
   end
   transmitted = {}
   dyn_ids = {}
+  dyn_meta = {}
+end
+
+local retransmit_timer = nil
+
+function M.retransmit_active()
+  if not M.supported() then
+    return
+  end
+  local sent = false
+  for _, entry in pairs(transmitted) do
+    if entry.png_path and png_ready(entry.png_path) then
+      ensure_hl(entry.id)
+      local seq = string.format("\27_Ga=T,f=100,t=f,U=1,i=%d,c=2,r=1,q=2;%s\27\\", entry.id, b64(entry.png_path))
+      ui_send(seq)
+      sent = true
+    end
+  end
+  for id, meta in pairs(dyn_meta) do
+    if meta.png_path and vim.fn.filereadable(meta.png_path) == 1 then
+      ensure_dyn_hl(id)
+      local seq = string.format(
+        "\27_Ga=T,f=100,t=f,U=1,i=%d,c=%d,r=%d,q=2;%s\27\\",
+        id,
+        meta.cols,
+        meta.rows,
+        b64(meta.png_path)
+      )
+      ui_send(seq)
+      sent = true
+    end
+  end
+  if sent then
+    schedule_redraw()
+  end
+end
+
+local function schedule_retransmit()
+  if not M.supported() then
+    return
+  end
+  if retransmit_timer then
+    pcall(function()
+      retransmit_timer:stop()
+      retransmit_timer:close()
+    end)
+    retransmit_timer = nil
+  end
+  local t = vim.uv.new_timer()
+  if not t then
+    vim.schedule(M.retransmit_active)
+    return
+  end
+  retransmit_timer = t
+  t:start(60, 0, function()
+    if retransmit_timer == t then
+      pcall(function()
+        t:stop()
+        t:close()
+      end)
+      retransmit_timer = nil
+    end
+    vim.schedule(M.retransmit_active)
+  end)
 end
 
 local group = vim.api.nvim_create_augroup("charm_kitty_graphics", { clear = true })
@@ -605,6 +682,17 @@ vim.api.nvim_create_autocmd("UIEnter", {
 if util.has_ui() then
   M.pretransmit_all()
 end
+
+vim.api.nvim_create_autocmd({ "FocusGained", "VimResume", "VimResized" }, {
+  group = group,
+  callback = function()
+    schedule_retransmit()
+  end,
+})
+
+vim.api.nvim_create_user_command("CharmRedrawIcons", function()
+  M.retransmit_active()
+end, {})
 
 vim.api.nvim_create_autocmd("ColorScheme", {
   group = group,
