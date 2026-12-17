@@ -1,8 +1,21 @@
 local float = require("charm.ui.float")
+local kitty = require("charm.theme.kitty")
 local util = require("charm.core.util")
 local git = require("charm.tools.git")
 
 local M = {}
+
+local function icon_for(path)
+  local ok, icons = pcall(require, "charm.theme.icons")
+  if not ok or not icons then
+    return nil
+  end
+  local fn = icons.for_path or icons.for_name
+  if not fn then
+    return nil
+  end
+  return fn(path)
+end
 
 local TABS = {
   { id = "status", label = "Status" },
@@ -70,6 +83,9 @@ local ui = {
   preview_title = "Preview",
   preview_stats = "",
   preview_scroll = 1,
+  tab_hits = {},
+  hover_tab = nil,
+  hover_timer = nil,
   closing = false,
 }
 
@@ -84,11 +100,24 @@ local function notify(msg, level)
   require("charm.ui.notify").push(msg, level or "info")
 end
 
+local function stop_hover_timer()
+  if ui.hover_timer then
+    pcall(ui.hover_timer.stop, ui.hover_timer)
+    if not ui.hover_timer:is_closing() then
+      pcall(ui.hover_timer.close, ui.hover_timer)
+    end
+    ui.hover_timer = nil
+  end
+end
+
 local function close_all()
   if ui.closing then
     return
   end
   ui.closing = true
+  stop_hover_timer()
+  ui.tab_hits = {}
+  ui.hover_tab = nil
   pcall(vim.api.nvim_clear_autocmds, { group = resize_group })
   local lw, rw, prev = ui.left_win, ui.right_win, ui.prev_win
   ui.left_win, ui.left_buf = nil, nil
@@ -407,7 +436,7 @@ local function update_preview()
   end
 end
 
-local function format_item_chunks(item, selected, row_w)
+local function format_item_chunks(item, selected, row_w, on_kitty_ready)
   local edge_hl = selected and "CharmSelect" or "CharmFloat"
   local file_hl = selected and "CharmSelect" or "CharmFile"
   local meta_hl = selected and "CharmSelectMuted" or "CharmFaint"
@@ -441,12 +470,27 @@ local function format_item_chunks(item, selected, row_w)
       badge_hl = "CharmGitMod"
     end
 
-    local path_w = math.max(4, inner_w - 4)
+    local ic = item.path and item.path ~= "" and icon_for(item.path) or nil
+    local icon_text, icon_hl, icon_w
+    if ic then
+      local kic = ic.svg and kitty.get(ic.svg, on_kitty_ready) or nil
+      icon_text = kic and kic.text or ic.glyph
+      icon_hl = kic and (selected and kic.hl_sel or kic.hl)
+        or (selected and (ic.group_sel or "CharmSelect") or ic.group)
+      icon_w = kic and kic.width or util.display_width(ic.glyph)
+    end
+
+    local prefix_w = 4 + (icon_w and (icon_w + 1) or 0)
+    local path_w = math.max(4, inner_w - prefix_w)
     local path_txt = util.pad(util.truncate(item.path or "", path_w), path_w)
     chunks[#chunks + 1] = { staged_glyph, staged_hl }
     chunks[#chunks + 1] = { " ", edge_hl }
     chunks[#chunks + 1] = { code, badge_hl }
     chunks[#chunks + 1] = { " ", edge_hl }
+    if icon_text then
+      chunks[#chunks + 1] = { icon_text, icon_hl }
+      chunks[#chunks + 1] = { " ", edge_hl }
+    end
     chunks[#chunks + 1] = { path_txt, file_hl }
   elseif ui.tab == "commits" then
     local hash = item.hash or ""
@@ -545,12 +589,24 @@ local function render_left()
 
   -- Real line 1: Soft-Forge tab strip (Status │ Commits │ Branches │ Stash)
   local tab_chunks = { { " ", "CharmFloat" } }
+  ui.tab_hits = {}
+  local tab_col = 2
   for i, t in ipairs(TABS) do
     if i > 1 then
       tab_chunks[#tab_chunks + 1] = { " │ ", "CharmSep" }
+      tab_col = tab_col + 3
     end
+    local w = util.display_width(t.label)
+    ui.tab_hits[#ui.tab_hits + 1] = {
+      id = t.id,
+      start_col = tab_col,
+      end_col = tab_col + w - 1,
+    }
     local active = (t.id == ui.tab)
-    tab_chunks[#tab_chunks + 1] = { t.label, active and "CharmTabSel" or "CharmMuted" }
+    local hovered = (t.id == ui.hover_tab)
+    local hl = active and "CharmTabSel" or (hovered and "CharmPrimary" or "CharmMuted")
+    tab_chunks[#tab_chunks + 1] = { t.label, hl }
+    tab_col = tab_col + w
   end
   float.render_line_chunks(ui.left_buf, left_ns, 1, tab_chunks, { priority = 100 })
 
@@ -575,6 +631,18 @@ local function render_left()
     local has_scrollbar = total > visible_rows
     local row_w = has_scrollbar and math.max(8, width - 1) or width
     local thumb_start, thumb_end = float.scrollbar_thumb(total, visible_rows, ui.scroll)
+    local function schedule_render_left()
+      if ui._kitty_repaint or not is_open() then
+        return
+      end
+      ui._kitty_repaint = true
+      vim.schedule(function()
+        ui._kitty_repaint = false
+        if is_open() then
+          render_left()
+        end
+      end)
+    end
 
     for v = 1, visible_rows do
       local i = ui.scroll + v - 1
@@ -582,7 +650,7 @@ local function render_left()
       if item then
         local row0 = 2 + v
         local selected = (i == ui.idx)
-        local row = format_item_chunks(item, selected, row_w)
+        local row = format_item_chunks(item, selected, row_w, schedule_render_left)
         if has_scrollbar then
           if thumb_start and v >= thumb_start and v <= thumb_end then
             row[#row + 1] = { "┃", "CharmScrollThumb" }
@@ -594,10 +662,10 @@ local function render_left()
           float.render_line_chunks(ui.left_buf, left_ns, row0, row, {
             line_hl_group = "CharmSelect",
             hl_eol = true,
-            priority = 90,
+            priority = 200,
           })
         else
-          float.render_line_chunks(ui.left_buf, left_ns, row0, row, { priority = 90 })
+          float.render_line_chunks(ui.left_buf, left_ns, row0, row, { priority = 200 })
         end
       end
     end
@@ -675,7 +743,9 @@ local function load_tab(keep_idx)
 end
 
 local function switch_tab(id)
+  stop_hover_timer()
   ui.tab = id
+  ui.hover_tab = nil
   ui.items = {}
   ui.idx = 1
   ui.scroll = 1
@@ -694,6 +764,7 @@ local function move(delta)
   if #ui.items == 0 then
     return
   end
+  stop_hover_timer()
   ui.idx = math.max(1, math.min(#ui.items, ui.idx + delta))
   render_left()
   update_preview()
@@ -703,9 +774,64 @@ local function jump(pos)
   if #ui.items == 0 then
     return
   end
+  stop_hover_timer()
   ui.idx = math.max(1, math.min(#ui.items, pos))
   render_left()
   update_preview()
+end
+
+local function visible_list_height()
+  if ui.left_win and vim.api.nvim_win_is_valid(ui.left_win) then
+    return math.max(1, vim.api.nvim_win_get_height(ui.left_win) - 5)
+  end
+  return 10
+end
+
+local function visible_preview_height()
+  if ui.right_win and vim.api.nvim_win_is_valid(ui.right_win) then
+    return math.max(1, vim.api.nvim_win_get_height(ui.right_win) - 4)
+  end
+  return 16
+end
+
+local function tab_at_col(col)
+  for _, hit in ipairs(ui.tab_hits or {}) do
+    if col >= hit.start_col and col <= hit.end_col then
+      return hit.id
+    end
+  end
+  return nil
+end
+
+local function list_row_to_idx(line)
+  local vis = visible_list_height()
+  local v = line - 3
+  if v < 1 or v > vis then
+    return nil
+  end
+  local idx = ui.scroll + v - 1
+  if idx >= 1 and idx <= #ui.items then
+    return idx
+  end
+  return nil
+end
+
+local function schedule_preview_update()
+  stop_hover_timer()
+  local timer = vim.uv.new_timer()
+  if not timer then
+    update_preview()
+    return
+  end
+  ui.hover_timer = timer
+  timer:start(60, 0, vim.schedule_wrap(function()
+    if ui.hover_timer == timer then
+      stop_hover_timer()
+    end
+    if is_open() then
+      update_preview()
+    end
+  end))
 end
 
 local function refocus_left()
@@ -1239,6 +1365,8 @@ function M.open(tab)
     vim.keymap.set("n", "<Down>", function() move(1) end, lopts)
     vim.keymap.set("n", "k", function() move(-1) end, lopts)
     vim.keymap.set("n", "<Up>", function() move(-1) end, lopts)
+    vim.keymap.set("n", "<PageDown>", function() move(visible_list_height()) end, lopts)
+    vim.keymap.set("n", "<PageUp>", function() move(-visible_list_height()) end, lopts)
     vim.keymap.set("n", "gg", function() jump(1) end, lopts)
     vim.keymap.set("n", "G", function() jump(#ui.items) end, lopts)
 
@@ -1291,6 +1419,8 @@ function M.open(tab)
     vim.keymap.set("n", "<Down>", function() scroll_preview(1) end, ropts)
     vim.keymap.set("n", "k", function() scroll_preview(-1) end, ropts)
     vim.keymap.set("n", "<Up>", function() scroll_preview(-1) end, ropts)
+    vim.keymap.set("n", "<PageDown>", function() scroll_preview(visible_preview_height()) end, ropts)
+    vim.keymap.set("n", "<PageUp>", function() scroll_preview(-visible_preview_height()) end, ropts)
     vim.keymap.set("n", "<C-d>", function()
       local h = ui.right_win and vim.api.nvim_win_is_valid(ui.right_win) and vim.api.nvim_win_get_height(ui.right_win) or 20
       scroll_preview(math.max(1, math.floor((h - 4) / 2)))
@@ -1322,6 +1452,115 @@ function M.open(tab)
     vim.keymap.set("n", "<C-l>", "<Nop>", ropts)
     vim.keymap.set("n", "<C-j>", "<Nop>", ropts)
     vim.keymap.set("n", "<C-k>", "<Nop>", ropts)
+
+    -- Mouse hover, click, double-click, and wheel scroll across both panes
+    local function handle_mouse_move()
+      if not is_open() then
+        return
+      end
+      local pos = vim.fn.getmousepos()
+      if not pos or pos.winid ~= ui.left_win then
+        if ui.hover_tab ~= nil then
+          ui.hover_tab = nil
+          render_left()
+        end
+        return
+      end
+      if pos.line == 2 then
+        local col = pos.wincol or pos.column or 0
+        local hit = tab_at_col(col)
+        if hit ~= ui.hover_tab then
+          ui.hover_tab = hit
+          render_left()
+        end
+        return
+      end
+      local need_render = false
+      if ui.hover_tab ~= nil then
+        ui.hover_tab = nil
+        need_render = true
+      end
+      local idx = list_row_to_idx(pos.line or 0)
+      if idx and idx ~= ui.idx then
+        ui.idx = idx
+        render_left()
+        schedule_preview_update()
+      elseif need_render then
+        render_left()
+      end
+    end
+
+    local function handle_left_click(double_click)
+      if not is_open() then
+        return
+      end
+      local pos = vim.fn.getmousepos()
+      if not pos or pos.winid == 0 then
+        close_all()
+        return
+      end
+      if pos.winid == ui.right_win then
+        if ui.right_win and vim.api.nvim_win_is_valid(ui.right_win) then
+          pcall(vim.api.nvim_set_current_win, ui.right_win)
+        end
+        return
+      end
+      if pos.winid ~= ui.left_win then
+        close_all()
+        return
+      end
+      if vim.api.nvim_get_current_win() ~= ui.left_win then
+        pcall(vim.api.nvim_set_current_win, ui.left_win)
+      end
+      if pos.line == 2 then
+        local col = pos.wincol or pos.column or 0
+        local hit = tab_at_col(col)
+        if hit and hit ~= ui.tab then
+          switch_tab(hit)
+        end
+        return
+      end
+      local idx = list_row_to_idx(pos.line or 0)
+      if idx then
+        if idx ~= ui.idx then
+          stop_hover_timer()
+          ui.idx = idx
+          render_left()
+          update_preview()
+        end
+        if double_click then
+          activate_item()
+        end
+      end
+    end
+
+    local function handle_wheel(delta, default_right)
+      if not is_open() then
+        return
+      end
+      local pos = vim.fn.getmousepos()
+      if pos and pos.winid == ui.right_win then
+        scroll_preview(delta)
+      elseif pos and pos.winid == ui.left_win then
+        move(delta)
+      elseif default_right then
+        scroll_preview(delta)
+      else
+        move(delta)
+      end
+    end
+
+    vim.keymap.set("n", "<MouseMove>", handle_mouse_move, lopts)
+    vim.keymap.set("n", "<LeftMouse>", function() handle_left_click(false) end, lopts)
+    vim.keymap.set("n", "<2-LeftMouse>", function() handle_left_click(true) end, lopts)
+    vim.keymap.set("n", "<ScrollWheelDown>", function() handle_wheel(3, false) end, lopts)
+    vim.keymap.set("n", "<ScrollWheelUp>", function() handle_wheel(-3, false) end, lopts)
+
+    vim.keymap.set("n", "<MouseMove>", handle_mouse_move, ropts)
+    vim.keymap.set("n", "<LeftMouse>", function() handle_left_click(false) end, ropts)
+    vim.keymap.set("n", "<2-LeftMouse>", function() handle_left_click(true) end, ropts)
+    vim.keymap.set("n", "<ScrollWheelDown>", function() handle_wheel(3, true) end, ropts)
+    vim.keymap.set("n", "<ScrollWheelUp>", function() handle_wheel(-3, true) end, ropts)
 
     -- Lifecycle cleanup on BOTH panes
     for _, b in ipairs({ lbuf, rbuf }) do

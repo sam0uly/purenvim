@@ -823,12 +823,55 @@ function M.toggle()
   toggle_kind("bottom")
 end
 
+function M.new_horizontal()
+  cleanup_dead()
+  return create_instance({ kind = "bottom" })
+end
+
+function M.new_vertical()
+  cleanup_dead()
+  return create_instance({ kind = "vertical" })
+end
+
+function M.hide_all()
+  cleanup_dead()
+  local hid = 0
+  for _, inst in ipairs(instances) do
+    if win_valid(inst) then
+      close_win(inst)
+      hid = hid + 1
+    end
+  end
+  if hid == 0 then
+    local act = find_by_id(active_id)
+    if act and not act.named_key then
+      open_window(act)
+    end
+  end
+end
+
 function M.toggle_horizontal()
   toggle_kind("bottom")
 end
 
 function M.toggle_float()
-  toggle_kind("float")
+  cleanup_dead()
+  -- Enforce at most 1 floating terminal at any time: toggle/hide it if open
+  local cur_inst = find_by_buf(vim.api.nvim_get_current_buf())
+  if cur_inst and cur_inst.kind == "float" then
+    close_win(cur_inst)
+    return
+  end
+  local existing = find_by_kind("float")
+  if existing then
+    if win_valid(existing) then
+      close_win(existing)
+    else
+      open_window(existing)
+    end
+    return
+  end
+  create_instance({ kind = "float" })
 end
 
 function M.toggle_vertical()
@@ -845,7 +888,12 @@ function M.new(kind)
     local cur = current_or_active()
     kind = cur and cur.kind or "bottom"
   end
-  return create_instance({ kind = normalize_kind(kind) })
+  kind = normalize_kind(kind)
+  if kind == "float" then
+    -- Never allow > 1 floating terminal; toggle/focus the single float instead
+    return M.toggle_float()
+  end
+  return create_instance({ kind = kind })
 end
 
 local function cycle_instance(dir)

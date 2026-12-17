@@ -752,20 +752,129 @@ local function update_inline_blame(buf)
     if not info then
       return
     end
-    local label
+    local chunks
     if info.uncommitted then
-      label = "  uncommitted"
+      chunks = {
+        { "  ● ", "CharmGitMod" },
+        { "uncommitted", "CharmGitBlame" },
+      }
     else
       local rel_t = util.relative_time(info.time)
-      local summary = util.truncate(info.summary or "", 48)
-      label = string.format("  %s • %s, %s • %s", info.short, info.author or "", rel_t, summary)
+      local summary = util.truncate(info.summary or "", 46)
+      chunks = {
+        { "  " .. info.short, "CharmGitHash" },
+        { " · ", "CharmSep" },
+        { info.author or "", "CharmMuted" },
+        { ", " .. rel_t, "CharmFaint" },
+        { " · " .. summary, "CharmGitBlame" },
+      }
     end
     clear_inline_blame(buf)
     pcall(vim.api.nvim_buf_set_extmark, buf, blame_ns, lnum - 1, 0, {
-      virt_text = { { label, "CharmGitBlame" } },
+      virt_text = chunks,
       virt_text_pos = "eol",
       priority = 5,
     })
+  end)
+end
+
+local blame_hover = { win = nil, buf = nil, lnum = nil, timer = nil }
+
+local function close_blame_hover()
+  if blame_hover.timer then
+    pcall(vim.fn.timer_stop, blame_hover.timer)
+    blame_hover.timer = nil
+  end
+  if blame_hover.win and vim.api.nvim_win_is_valid(blame_hover.win) then
+    pcall(vim.api.nvim_win_close, blame_hover.win, true)
+  end
+  blame_hover.win = nil
+  blame_hover.buf = nil
+  blame_hover.lnum = nil
+end
+
+function M.hover_blame_at(win, lnum)
+  if not win or not vim.api.nvim_win_is_valid(win) or not cache.root then
+    return
+  end
+  local buf = vim.api.nvim_win_get_buf(win)
+  if vim.bo[buf].buftype ~= "" then
+    return
+  end
+  local name = vim.api.nvim_buf_get_name(buf)
+  local rel = rel_to_root(name)
+  if not rel then
+    return
+  end
+  git({ "blame", "--porcelain", "-L", lnum .. "," .. lnum, "--", rel }, cache.root, function(text)
+    if not text or not vim.api.nvim_win_is_valid(win) then
+      return
+    end
+    local info = parse_porcelain_blame(text)
+    if not info then
+      return
+    end
+    close_blame_hover()
+    local float = require("charm.ui.float")
+    local lines
+    if info.uncommitted then
+      lines = {
+        "",
+        "",
+        "  Not committed yet",
+        "  Working tree changes on line " .. tostring(lnum),
+        "",
+      }
+    else
+      local date_s = info.time and os.date("%Y-%m-%d %H:%M", info.time) or ""
+      local rel_t = util.relative_time(info.time)
+      lines = {
+        "",
+        "",
+        "  " .. (info.summary or ""),
+        "  " .. (info.author or "") .. " " .. (info.mail or ""),
+        "  " .. date_s .. " (" .. rel_t .. ")",
+        "",
+      }
+    end
+    local max_w = 34
+    for _, l in ipairs(lines) do
+      max_w = math.max(max_w, util.display_width(l) + 2)
+    end
+    local w = math.min(64, max_w)
+    local hbuf = vim.api.nvim_create_buf(false, true)
+    vim.bo[hbuf].buftype = "nofile"
+    vim.bo[hbuf].bufhidden = "wipe"
+    vim.api.nvim_buf_set_lines(hbuf, 0, -1, false, lines)
+    vim.bo[hbuf].modifiable = false
+
+    local ok, hwin = pcall(vim.api.nvim_open_win, hbuf, false, {
+      relative = "mouse",
+      row = 1,
+      col = 1,
+      width = w,
+      height = #lines,
+      style = "minimal",
+      border = "rounded",
+      focusable = false,
+      zindex = 68,
+      noautocmd = true,
+    })
+    if not ok then
+      pcall(vim.api.nvim_buf_delete, hbuf, { force = true })
+      return
+    end
+    blame_hover.win = hwin
+    blame_hover.buf = hbuf
+    blame_hover.lnum = lnum
+    vim.wo[hwin].winhighlight = float.winhl()
+    local bns = vim.api.nvim_create_namespace("charm_blame_hover")
+    float.render_line_chunks(hbuf, bns, 0, float.title(info.uncommitted and "Uncommitted" or ("Commit " .. info.short), w))
+    if not info.uncommitted then
+      pcall(vim.api.nvim_buf_set_extmark, hbuf, bns, 2, 0, { end_col = #lines[3], hl_group = "CharmPrimary" })
+      pcall(vim.api.nvim_buf_set_extmark, hbuf, bns, 3, 0, { end_col = #lines[4], hl_group = "CharmDim" })
+      pcall(vim.api.nvim_buf_set_extmark, hbuf, bns, 4, 0, { end_col = #lines[5], hl_group = "CharmFaint" })
+    end
   end)
 end
 
@@ -928,11 +1037,50 @@ function M.setup()
   vim.api.nvim_create_autocmd({ "CursorHold", "CursorMoved" }, {
     group = group,
     callback = function(ev)
+      close_blame_hover()
       if vim.bo[ev.buf].buftype == "" and charm_state.get("ui.blame") == true then
         schedule_inline_blame(ev.buf)
       end
     end,
   })
+
+  vim.keymap.set("n", "<MouseMove>", function()
+    if charm_state.get("ui.blame") ~= true then
+      close_blame_hover()
+      return "<MouseMove>"
+    end
+    local pos = vim.fn.getmousepos()
+    if not pos or pos.winid <= 0 or not vim.api.nvim_win_is_valid(pos.winid) then
+      close_blame_hover()
+      return "<MouseMove>"
+    end
+    local buf = vim.api.nvim_win_get_buf(pos.winid)
+    if vim.bo[buf].buftype ~= "" then
+      close_blame_hover()
+      return "<MouseMove>"
+    end
+    local lnum = pos.line
+    if lnum <= 0 then
+      close_blame_hover()
+      return "<MouseMove>"
+    end
+    local line_text = vim.api.nvim_buf_get_lines(buf, lnum - 1, lnum, false)[1] or ""
+    -- Trigger hover card when mouse hovers over the end-of-line inline git blame text
+    if pos.column > #line_text and lnum == last_blame_lnum and buf == last_blame_buf then
+      if blame_hover.lnum ~= lnum then
+        if blame_hover.timer then
+          pcall(vim.fn.timer_stop, blame_hover.timer)
+        end
+        blame_hover.timer = vim.fn.timer_start(280, function()
+          blame_hover.timer = nil
+          M.hover_blame_at(pos.winid, lnum)
+        end)
+      end
+    else
+      close_blame_hover()
+    end
+    return "<MouseMove>"
+  end, { expr = true, silent = true })
 
   vim.api.nvim_create_autocmd("BufWipeout", {
     group = group,

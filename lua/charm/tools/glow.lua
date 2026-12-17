@@ -17,6 +17,34 @@ local TARGET_FT = {
   charm_glow = true,
 }
 
+local HEADING_MARKERS = {
+  [2] = "◈ ",
+  [3] = "◇ ",
+  [4] = "▸ ",
+  [5] = "· ",
+  [6] = "· ",
+}
+
+local CALLOUTS = {
+  NOTE = { hl = "CharmInfo", icon = "ℹ", label = "Note" },
+  TIP = { hl = "CharmSuccess", icon = "✦", label = "Tip" },
+  IMPORTANT = { hl = "CharmPrimary", icon = "◆", label = "Important" },
+  WARNING = { hl = "CharmWarn", icon = "▲", label = "Warning" },
+  CAUTION = { hl = "CharmError", icon = "×", label = "Caution" },
+}
+
+local IMAGE_EXTS = {
+  png = true,
+  jpg = true,
+  jpeg = true,
+  gif = true,
+  webp = true,
+  bmp = true,
+  svg = true,
+  avif = true,
+  ico = true,
+}
+
 local function is_enabled()
   return state.get("ui.glamour") ~= false
 end
@@ -51,7 +79,7 @@ local function schedule_render(buf)
       render_timer:stop()
     end)
   end
-  render_timer:start(60, 0, vim.schedule_wrap(function()
+  render_timer:start(50, 0, vim.schedule_wrap(function()
     if vim.api.nvim_buf_is_valid(buf) and is_target(buf) then
       M.render_buf(buf)
     end
@@ -80,34 +108,476 @@ local function ensure_conceal(buf)
   end
 end
 
-local function render_inline(buf, row, line)
-  local pos = 1
-  while true do
+local function set_extmark(buf, row, col, opts)
+  pcall(vim.api.nvim_buf_set_extmark, buf, ns, row, col, opts)
+end
+
+local function spans_overlap(spans, s, e)
+  for _, sp in ipairs(spans) do
+    if s <= sp[2] and e >= sp[1] then
+      return true
+    end
+  end
+  return false
+end
+
+local function add_span(spans, s, e)
+  spans[#spans + 1] = { s, e }
+end
+
+local function resolve_image_path(buf, raw_path)
+  if not raw_path or raw_path == "" then
+    return nil
+  end
+  local path = vim.trim(raw_path)
+  if path:sub(1, 1) == "<" then
+    path = path:match("^<([^>]+)>") or path
+  else
+    path = path:match("^([^%s]+)") or path
+  end
+  if path == "" or path:match("^https?://") or path:match("^data:") then
+    return nil
+  end
+  local clean = path:gsub("[?#].*$", "")
+  local ext = clean:match("%.([%a%d]+)$")
+  if not ext or not IMAGE_EXTS[ext:lower()] then
+    return nil
+  end
+
+  local expanded = vim.fn.expand(clean)
+  local candidate
+  if expanded:sub(1, 1) == "/" then
+    candidate = expanded
+  else
+    local buf_name = vim.api.nvim_buf_get_name(buf)
+    local base_dir = (buf_name ~= "" and vim.fn.fnamemodify(buf_name, ":p:h")) or vim.fn.getcwd()
+    candidate = vim.fn.fnamemodify(base_dir .. "/" .. expanded, ":p")
+  end
+
+  local st = vim.uv.fs_stat(candidate)
+  if st and st.type == "file" then
+    return candidate
+  end
+  return nil
+end
+
+local function render_inline(buf, row, line, start_pos, win_w)
+  local len = #line
+  local init = start_pos or 1
+  if init > len then
+    return
+  end
+
+  local occupied = {}
+
+  -- 1. Inline code: `code`
+  local pos = init
+  while pos <= len do
     local s, e = line:find("`[^`]+`", pos)
     if not s then
       break
     end
-    vim.api.nvim_buf_set_extmark(buf, ns, row, s - 1, {
-      end_col = e,
-      hl_group = "CharmGlowCode",
-      priority = 90,
+    set_extmark(buf, row, s - 1, {
+      end_col = s,
+      conceal = "",
+      priority = 92,
     })
+    if s < e - 1 then
+      set_extmark(buf, row, s, {
+        end_col = e - 1,
+        hl_group = "CharmGlowCode",
+        priority = 90,
+      })
+    end
+    set_extmark(buf, row, e - 1, {
+      end_col = e,
+      conceal = "",
+      priority = 92,
+    })
+    add_span(occupied, s, e)
     pos = e + 1
   end
 
-  pos = 1
-  while true do
-    local s, e = line:find("%[[^%]]+%]%([^%)]+%)", pos)
+  -- 2. Inline images: ![alt](path)
+  pos = init
+  while pos <= len do
+    local s, e, alt, raw_path = line:find("!%[([^%]]*)%]%(([^%)]+)%)", pos)
     if not s then
       break
     end
-    vim.api.nvim_buf_set_extmark(buf, ns, row, s - 1, {
-      end_col = e,
-      hl_group = "CharmGlowLink",
-      priority = 85,
-    })
+    if not spans_overlap(occupied, s, e) then
+      local full_path = resolve_image_path(buf, raw_path)
+      if full_path then
+        local fname = vim.fn.fnamemodify(full_path, ":t")
+        set_extmark(buf, row, 0, {
+          virt_text = { { " 🖼 " .. fname .. " ", "CharmAccent" } },
+          virt_text_pos = "eol",
+          priority = 95,
+        })
+        local ok_media, media = pcall(require, "charm.tools.media")
+        if ok_media and type(media) == "table" and type(media.render_inline_image) == "function" then
+          pcall(media.render_inline_image, buf, row, full_path, {
+            alt = alt,
+            win_w = win_w,
+          })
+        end
+      end
+      add_span(occupied, s, e)
+    end
     pos = e + 1
   end
+
+  -- 3. Links: [label](url)
+  pos = init
+  while pos <= len do
+    local s, e, label = line:find("%[([^%]]+)%]%(([^%)]+)%)", pos)
+    if not s then
+      break
+    end
+    local is_img = s > 1 and line:sub(s - 1, s - 1) == "!"
+    if not is_img and not spans_overlap(occupied, s, e) then
+      local label_end = s + #label
+      set_extmark(buf, row, s - 1, {
+        end_col = s,
+        conceal = "",
+        priority = 92,
+      })
+      set_extmark(buf, row, s, {
+        end_col = label_end,
+        hl_group = "CharmGlowLink",
+        priority = 88,
+      })
+      set_extmark(buf, row, label_end, {
+        end_col = e,
+        conceal = "",
+        virt_text = { { " ↗", "CharmFaint" } },
+        virt_text_pos = "inline",
+        priority = 92,
+      })
+      add_span(occupied, s, e)
+    end
+    pos = e + 1
+  end
+
+  -- 4. Bold: **bold** and __bold__
+  for _, pat in ipairs({ "%*%*([^%*]+)%*%*", "__([^_]+)__" }) do
+    local is_under = pat:sub(1, 1) == "_"
+    pos = init
+    while pos <= len do
+      local s, e = line:find(pat, pos)
+      if not s then
+        break
+      end
+      local valid = not spans_overlap(occupied, s, e)
+      if valid and is_under then
+        local prev_ch = s > 1 and line:sub(s - 1, s - 1) or ""
+        local next_ch = e < len and line:sub(e + 1, e + 1) or ""
+        if prev_ch:match("[%w_]") or next_ch:match("[%w_]") then
+          valid = false
+        end
+      end
+      if valid and s + 1 < e - 2 then
+        set_extmark(buf, row, s - 1, {
+          end_col = s + 1,
+          conceal = "",
+          priority = 87,
+        })
+        set_extmark(buf, row, s + 1, {
+          end_col = e - 2,
+          hl_group = "@markup.strong",
+          priority = 86,
+        })
+        set_extmark(buf, row, e - 2, {
+          end_col = e,
+          conceal = "",
+          priority = 87,
+        })
+        add_span(occupied, s, s + 1)
+        add_span(occupied, e - 1, e)
+      end
+      pos = e + 1
+    end
+  end
+
+  -- 5. Strikethrough: ~~strike~~
+  pos = init
+  while pos <= len do
+    local s, e = line:find("~~([^~]+)~~", pos)
+    if not s then
+      break
+    end
+    if not spans_overlap(occupied, s, e) and s + 1 < e - 2 then
+      set_extmark(buf, row, s - 1, {
+        end_col = s + 1,
+        conceal = "",
+        priority = 86,
+      })
+      set_extmark(buf, row, s + 1, {
+        end_col = e - 2,
+        hl_group = "@markup.strikethrough",
+        priority = 85,
+      })
+      set_extmark(buf, row, e - 2, {
+        end_col = e,
+        conceal = "",
+        priority = 86,
+      })
+      add_span(occupied, s, s + 1)
+      add_span(occupied, e - 1, e)
+    end
+    pos = e + 1
+  end
+
+  -- 6. Italic: *italic* and _italic_
+  for _, spec in ipairs({
+    { pat = "%*([^%*]+)%*", ch = "*", under = false },
+    { pat = "_([^_]+)_", ch = "_", under = true },
+  }) do
+    pos = init
+    while pos <= len do
+      local s, e, inner = line:find(spec.pat, pos)
+      if not s then
+        break
+      end
+      local valid = inner and not inner:match("^%s") and not inner:match("%s$")
+        and not spans_overlap(occupied, s, s)
+        and not spans_overlap(occupied, e, e)
+      if valid then
+        local prev_ch = s > 1 and line:sub(s - 1, s - 1) or ""
+        local next_ch = e < len and line:sub(e + 1, e + 1) or ""
+        if prev_ch == spec.ch or next_ch == spec.ch then
+          valid = false
+        elseif spec.under and (prev_ch:match("[%w_]") or next_ch:match("[%w_]")) then
+          valid = false
+        end
+      end
+      if valid and s < e - 1 then
+        set_extmark(buf, row, s - 1, {
+          end_col = s,
+          conceal = "",
+          priority = 85,
+        })
+        set_extmark(buf, row, s, {
+          end_col = e - 1,
+          hl_group = "@markup.italic",
+          priority = 84,
+        })
+        set_extmark(buf, row, e - 1, {
+          end_col = e,
+          conceal = "",
+          priority = 85,
+        })
+        add_span(occupied, s, s)
+        add_span(occupied, e, e)
+      end
+      pos = e + 1
+    end
+  end
+end
+
+local function is_table_row(line)
+  local trimmed = vim.trim(line)
+  return #trimmed >= 3 and trimmed:sub(1, 1) == "|" and trimmed:sub(-1) == "|"
+end
+
+local function is_table_sep(line)
+  if not is_table_row(line) then
+    return false
+  end
+  local trimmed = vim.trim(line)
+  local inner = trimmed:sub(2, -2)
+  local has_dash = false
+  for cell in (inner .. "|"):gmatch("([^|]*)|") do
+    if not cell:match("^%s*:?%-+:?%s*$") then
+      return false
+    end
+    has_dash = true
+  end
+  return has_dash
+end
+
+local function build_table_border(ref_line, left_ch, mid_ch, right_ch)
+  local indent = ref_line:match("^(%s*)") or ""
+  local body = vim.trim(ref_line)
+  local pipes = {}
+  local pos = 1
+  while true do
+    local p = body:find("|", pos, true)
+    if not p then
+      break
+    end
+    pipes[#pipes + 1] = p
+    pos = p + 1
+  end
+  if #pipes < 2 then
+    return indent .. left_ch .. string.rep("─", math.max(3, util.display_width(body) - 2)) .. right_ch
+  end
+
+  local out = { indent }
+  for k = 1, #pipes do
+    if k == 1 then
+      out[#out + 1] = left_ch
+    elseif k == #pipes then
+      out[#out + 1] = right_ch
+    else
+      out[#out + 1] = mid_ch
+    end
+    if k < #pipes then
+      local seg = body:sub(pipes[k] + 1, pipes[k + 1] - 1)
+      local seg_w = math.max(1, util.display_width(seg))
+      out[#out + 1] = string.rep("─", seg_w)
+    end
+  end
+  return table.concat(out)
+end
+
+local function render_table_block(buf, lines, t_start, t_end, sep_idx, skip_row, win_w)
+  local sep_line = lines[sep_idx]
+  local top_rule = build_table_border(sep_line, "╭", "┬", "╮")
+  local mid_rule = build_table_border(sep_line, "├", "┼", "┤")
+  local bot_rule = build_table_border(sep_line, "╰", "┴", "╯")
+
+  local first_row = t_start - 1
+  if first_row ~= skip_row then
+    set_extmark(buf, first_row, 0, {
+      virt_lines = { { { top_rule, "CharmSep" } } },
+      virt_lines_above = true,
+      priority = 95,
+    })
+  end
+
+  for idx = t_start, t_end do
+    local row = idx - 1
+    local line = lines[idx]
+    if row ~= skip_row then
+      if idx == sep_idx then
+        local sep_indent = line:match("^(%s*)") or ""
+        local trimmed_mid = mid_rule:sub(#sep_indent + 1)
+        set_extmark(buf, row, #sep_indent, {
+          virt_text = { { trimmed_mid, "CharmSep" } },
+          virt_text_pos = "overlay",
+          priority = 105,
+        })
+      else
+        local is_header = idx < sep_idx
+        local pipe_positions = {}
+        local p = 1
+        while true do
+          local found = line:find("|", p, true)
+          if not found then
+            break
+          end
+          pipe_positions[#pipe_positions + 1] = found
+          set_extmark(buf, row, found - 1, {
+            virt_text = { { "│", "CharmSep" } },
+            virt_text_pos = "overlay",
+            priority = 105,
+          })
+          p = found + 1
+        end
+
+        if is_header then
+          for k = 1, #pipe_positions - 1 do
+            local cs = pipe_positions[k]
+            local ce = pipe_positions[k + 1] - 1
+            if cs < ce then
+              set_extmark(buf, row, cs, {
+                end_col = ce,
+                hl_group = "CharmPrimary",
+                priority = 90,
+              })
+            end
+          end
+        else
+          render_inline(buf, row, line, 1, win_w)
+        end
+      end
+    end
+  end
+
+  local last_row = t_end - 1
+  if last_row ~= skip_row then
+    set_extmark(buf, last_row, 0, {
+      virt_lines = { { { bot_rule, "CharmSep" } } },
+      priority = 95,
+    })
+  end
+end
+
+local function render_callout_block(buf, lines, c_start, c_end, spec, skip_row, win_w)
+  for idx = c_start, c_end do
+    local row = idx - 1
+    local line = lines[idx]
+
+    set_extmark(buf, row, 0, {
+      line_hl_group = "CharmGlowCodeBlock",
+      priority = 60,
+    })
+
+    if row ~= skip_row then
+      if idx == c_start then
+        local indent, tag_end, extra = line:match("^(%s*)>%s*%[!%u+%]()(.*)$")
+        local col = #(indent or "")
+        local custom = vim.trim(extra or "")
+        if custom == "" then
+          set_extmark(buf, row, col, {
+            end_col = #line,
+            conceal = "",
+            virt_text = {
+              { "▌ ", spec.hl },
+              { spec.icon .. " " .. spec.label, spec.hl },
+            },
+            virt_text_pos = "inline",
+            priority = 105,
+          })
+        else
+          local conceal_end = (tag_end or (#line + 1)) - 1
+          set_extmark(buf, row, col, {
+            end_col = conceal_end,
+            conceal = "",
+            virt_text = {
+              { "▌ ", spec.hl },
+              { spec.icon .. " ", spec.hl },
+            },
+            virt_text_pos = "inline",
+            priority = 105,
+          })
+          if conceal_end < #line then
+            set_extmark(buf, row, conceal_end, {
+              end_col = #line,
+              hl_group = spec.hl,
+              priority = 95,
+            })
+          end
+        end
+      else
+        local indent, after_gt = line:match("^(%s*)>%s?()")
+        local col = #(indent or "")
+        local conceal_end = (after_gt or (col + 2)) - 1
+        conceal_end = math.min(#line, math.max(col + 1, conceal_end))
+        set_extmark(buf, row, col, {
+          end_col = conceal_end,
+          conceal = "",
+          virt_text = { { "▌ ", spec.hl } },
+          virt_text_pos = "inline",
+          priority = 105,
+        })
+        render_inline(buf, row, line, conceal_end + 1, win_w)
+      end
+    end
+  end
+end
+
+local function indent_width(ws)
+  local w = 0
+  for i = 1, #ws do
+    if ws:sub(i, i) == "\t" then
+      w = w + 2
+    else
+      w = w + 1
+    end
+  end
+  return w
 end
 
 function M.render_buf(buf, opts)
@@ -150,19 +620,27 @@ function M.render_buf(buf, opts)
   local fence_char = nil
   local fence_len = 0
 
-  for i, line in ipairs(lines) do
+  local i = 1
+  while i <= count do
+    local line = lines[i]
     local row = i - 1
 
     if in_code then
-      vim.api.nvim_buf_set_extmark(buf, ns, row, 0, {
+      set_extmark(buf, row, 0, {
         line_hl_group = "CharmGlowCodeBlock",
         priority = 60,
       })
-      local close_fence = line:match("^%s*(" .. fence_char .. "+)%s*$")
+      local close_indent, close_fence = line:match("^(%s*)(" .. fence_char .. "+)%s*$")
       if close_fence and #close_fence >= fence_len then
         if row ~= skip_row then
-          vim.api.nvim_buf_set_extmark(buf, ns, row, 0, {
-            virt_text = { { string.rep("─", math.min(win_w, 48)), "CharmGlowRule" } },
+          local c_indent = #(close_indent or "")
+          local rule_len = math.max(12, win_w - c_indent - 1)
+          local orig_w = util.display_width(line:sub(c_indent + 1))
+          if rule_len + 1 < orig_w then
+            rule_len = orig_w - 1
+          end
+          set_extmark(buf, row, c_indent, {
+            virt_text = { { "╰" .. string.rep("─", rule_len), "CharmSep" } },
             virt_text_pos = "overlay",
             priority = 110,
           })
@@ -171,6 +649,7 @@ function M.render_buf(buf, opts)
         fence_char = nil
         fence_len = 0
       end
+      i = i + 1
     else
       local indent, fence, rest = line:match("^(%s*)(```+)(.*)$")
       if not fence then
@@ -181,112 +660,200 @@ function M.render_buf(buf, opts)
         in_code = true
         fence_char = fence:sub(1, 1)
         fence_len = #fence
-        vim.api.nvim_buf_set_extmark(buf, ns, row, 0, {
+        set_extmark(buf, row, 0, {
           line_hl_group = "CharmGlowCodeBlock",
           priority = 60,
         })
         if row ~= skip_row then
           local lang = vim.trim((rest or ""):match("^([^%s]+)") or "")
-          local label = lang ~= "" and (" ◈ " .. lang .. " ") or " ◈ code "
-          local pad = math.max(0, #line - util.display_width(label))
-          vim.api.nvim_buf_set_extmark(buf, ns, row, #indent, {
+          local badge = lang ~= "" and (" ◈ " .. lang .. " ") or " ◈ code "
+          local left = "╭─"
+          local avail = math.max(16, win_w - #indent)
+          local used = util.display_width(left) + util.display_width(badge) + 1
+          local rem = math.max(4, avail - used)
+          local orig_w = util.display_width(line:sub(#indent + 1))
+          if used + rem < orig_w then
+            rem = orig_w - used
+          end
+          set_extmark(buf, row, #indent, {
             virt_text = {
-              { label, "CharmBadge" },
-              { string.rep(" ", pad), "CharmGlowCodeBlock" },
+              { left, "CharmSep" },
+              { badge, "CharmBadge" },
+              { " " .. string.rep("─", rem), "CharmSep" },
             },
             virt_text_pos = "overlay",
             priority = 110,
           })
         end
-      elseif row ~= skip_row then
-        local hashes, title = line:match("^(#+)%s+(.+)$")
-        if hashes and title then
-          local level = math.min(#hashes, 6)
-          local hl_group = "CharmGlowH" .. level
-          if level == 1 then
-            vim.api.nvim_buf_set_extmark(buf, ns, row, 0, {
-              end_col = #hashes + 1,
-              conceal = "",
-              priority = 95,
-            })
-            vim.api.nvim_buf_set_extmark(buf, ns, row, #hashes + 1, {
-              end_col = #line,
-              hl_group = "CharmGlowH1",
-              priority = 100,
-            })
-          else
-            vim.api.nvim_buf_set_extmark(buf, ns, row, 0, {
-              end_col = #hashes,
-              hl_group = "CharmFaint",
-              priority = 95,
-            })
-            vim.api.nvim_buf_set_extmark(buf, ns, row, #hashes, {
-              end_col = #line,
-              hl_group = hl_group,
-              priority = 100,
-            })
+        i = i + 1
+      elseif is_table_row(line) then
+        local t_end = i
+        local sep_idx = nil
+        while t_end + 1 <= count and is_table_row(lines[t_end + 1]) do
+          t_end = t_end + 1
+          if not sep_idx and is_table_sep(lines[t_end]) then
+            sep_idx = t_end
           end
-        elseif line:match("^%s*([%-%*_])%s*%1%s*%1[%-%*_%s]*$") then
-          local rule = string.rep("─", math.max(20, win_w))
-          vim.api.nvim_buf_set_extmark(buf, ns, row, 0, {
-            virt_text = { { rule, "CharmGlowRule" } },
-            virt_text_pos = "overlay",
-            priority = 100,
-          })
-        elseif line:match("^%s*>") then
-          local q_indent = line:match("^(%s*)>")
-          local col = #q_indent
-          vim.api.nvim_buf_set_extmark(buf, ns, row, col, {
-            virt_text = { { "│", "CharmRail" } },
-            virt_text_pos = "overlay",
-            priority = 100,
-          })
-          if col + 1 < #line then
-            vim.api.nvim_buf_set_extmark(buf, ns, row, col + 1, {
-              end_col = #line,
-              hl_group = "CharmGlowQuote",
-              priority = 80,
-            })
-          end
-          render_inline(buf, row, line)
+        end
+        if t_end > i and sep_idx then
+          render_table_block(buf, lines, i, t_end, sep_idx, skip_row, win_w)
+          i = t_end + 1
         else
-          local cb_prefix = line:match("^(%s*[-*+]%s+%[[ xX]%])%s+")
-          if cb_prefix then
-            local cb_indent = cb_prefix:match("^(%s*)") or ""
-            local col = #cb_indent
-            local cb_state = cb_prefix:match("%[([ xX])%]")
-            local checked = cb_state == "x" or cb_state == "X"
-            local icon = checked and "✓" or "○"
-            local hl_group = checked and "CharmGlowCheck" or "CharmMuted"
-            local end_col = math.min(#line, #cb_prefix)
-            vim.api.nvim_buf_set_extmark(buf, ns, row, col, {
-              end_col = end_col,
-              conceal = "",
-              virt_text = { { icon, hl_group } },
-              virt_text_pos = "inline",
-              priority = 100,
-            })
-            if checked and end_col < #line then
-              vim.api.nvim_buf_set_extmark(buf, ns, row, end_col, {
-                end_col = #line,
-                hl_group = "CharmMuted",
-                priority = 75,
+          if row ~= skip_row then
+            render_inline(buf, row, line, 1, win_w)
+          end
+          i = i + 1
+        end
+      elseif line:match("^%s*>%s*%[!(%u+)%]") then
+        local kind = line:match("^%s*>%s*%[!(%u+)%]")
+        local spec = CALLOUTS[kind] or {
+          hl = "CharmInfo",
+          icon = "ℹ",
+          label = kind:sub(1, 1) .. kind:sub(2):lower(),
+        }
+        local c_end = i
+        while c_end + 1 <= count and lines[c_end + 1]:match("^%s*>") do
+          c_end = c_end + 1
+        end
+        render_callout_block(buf, lines, i, c_end, spec, skip_row, win_w)
+        i = c_end + 1
+      else
+        if row ~= skip_row then
+          local hashes, ws, title = line:match("^(#+)(%s+)(.+)$")
+          if hashes and title and #hashes <= 6 then
+            local level = #hashes
+            local prefix_len = #hashes + #ws
+            local hl_group = "CharmGlowH" .. level
+            if level == 1 then
+              set_extmark(buf, row, 0, {
+                end_col = prefix_len,
+                conceal = "",
+                priority = 95,
               })
-            end
-            render_inline(buf, row, line)
-          else
-            local li_indent = line:match("^(%s*)[%-%*]%s+")
-            if li_indent then
-              local col = #li_indent
-              vim.api.nvim_buf_set_extmark(buf, ns, row, col, {
-                virt_text = { { "•", "CharmSecondary" } },
-                virt_text_pos = "overlay",
+              set_extmark(buf, row, prefix_len, {
+                end_col = #line,
+                hl_group = "CharmGlowH1",
+                priority = 100,
+              })
+              local rule_w = math.max(1, math.min(win_w - 2, util.display_width(title) + 4))
+              set_extmark(buf, row, 0, {
+                virt_lines = { { { string.rep("─", rule_w), "CharmSep" } } },
+                priority = 95,
+              })
+            else
+              local marker = HEADING_MARKERS[level] or "· "
+              set_extmark(buf, row, 0, {
+                end_col = prefix_len,
+                conceal = "",
+                virt_text = { { marker, hl_group } },
+                virt_text_pos = "inline",
+                priority = 95,
+              })
+              set_extmark(buf, row, prefix_len, {
+                end_col = #line,
+                hl_group = hl_group,
                 priority = 100,
               })
             end
-            render_inline(buf, row, line)
+            render_inline(buf, row, line, prefix_len + 1, win_w)
+          elseif line:match("^%s*([%-%*_])%s*%1%s*%1[%-%*_%s]*$") then
+            local rule = string.rep("─", math.max(20, win_w))
+            set_extmark(buf, row, 0, {
+              virt_text = { { rule, "CharmGlowRule" } },
+              virt_text_pos = "overlay",
+              priority = 100,
+            })
+          elseif line:match("^%s*>") then
+            local pos_q = 1
+            local depth = 0
+            local last_gt = 0
+            while pos_q <= #line do
+              local s_ws, e_ws = line:find("^%s*", pos_q)
+              pos_q = (e_ws or pos_q - 1) + 1
+              if pos_q <= #line and line:sub(pos_q, pos_q) == ">" then
+                depth = depth + 1
+                last_gt = pos_q
+                local rail_hl = depth == 1 and "CharmRail" or "CharmPrimary"
+                set_extmark(buf, row, pos_q - 1, {
+                  virt_text = { { "│", rail_hl } },
+                  virt_text_pos = "overlay",
+                  priority = 100,
+                })
+                pos_q = pos_q + 1
+              else
+                break
+              end
+            end
+            if last_gt < #line then
+              set_extmark(buf, row, last_gt, {
+                end_col = #line,
+                hl_group = "CharmGlowQuote",
+                priority = 80,
+              })
+              render_inline(buf, row, line, last_gt + 1, win_w)
+            end
+          else
+            local cb_prefix, cb_state = line:match("^(%s*[-*+]%s+%[([ xX%-])%])%s+")
+            if cb_prefix and cb_state then
+              local cb_indent = cb_prefix:match("^(%s*)") or ""
+              local col = #cb_indent
+              local icon, hl_group
+              local checked = cb_state == "x" or cb_state == "X"
+              if checked then
+                icon = "✓"
+                hl_group = "CharmGlowCheck"
+              elseif cb_state == "-" then
+                icon = "◐"
+                hl_group = "CharmWarn"
+              else
+                icon = "○"
+                hl_group = "CharmMuted"
+              end
+              local end_col = math.min(#line, #cb_prefix)
+              set_extmark(buf, row, col, {
+                end_col = end_col,
+                conceal = "",
+                virt_text = { { icon, hl_group } },
+                virt_text_pos = "inline",
+                priority = 100,
+              })
+              if checked and end_col < #line then
+                set_extmark(buf, row, end_col, {
+                  end_col = #line,
+                  hl_group = "CharmMuted",
+                  priority = 75,
+                })
+              end
+              render_inline(buf, row, line, end_col + 1, win_w)
+            else
+              local li_indent = line:match("^(%s*)[%-%*%+]%s+")
+              if li_indent then
+                local col = #li_indent
+                local depth = math.floor(indent_width(li_indent) / 2)
+                local bullet, bullet_hl
+                if depth == 0 then
+                  bullet = "•"
+                  bullet_hl = "CharmSecondary"
+                elseif depth == 1 then
+                  bullet = "◦"
+                  bullet_hl = "CharmMuted"
+                else
+                  bullet = "▪"
+                  bullet_hl = "CharmMuted"
+                end
+                set_extmark(buf, row, col, {
+                  virt_text = { { bullet, bullet_hl } },
+                  virt_text_pos = "overlay",
+                  priority = 100,
+                })
+                render_inline(buf, row, line, col + 2, win_w)
+              else
+                render_inline(buf, row, line, 1, win_w)
+              end
+            end
           end
         end
+        i = i + 1
       end
     end
   end
@@ -430,6 +997,10 @@ function M.read(path_or_buf)
   end)
   map("j", "gj")
   map("k", "gk")
+  map("<PageDown>", "<C-f>")
+  map("<PageUp>", "<C-b>")
+  map("<ScrollWheelDown>", "3<C-e>")
+  map("<ScrollWheelUp>", "3<C-y>")
   map("e", function()
     float.close(win)
     if file_path then
