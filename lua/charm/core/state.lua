@@ -3,7 +3,7 @@ local util = require("charm.core.util")
 local M = {}
 
 local data = {
-  git = { branch = "", added = 0, deleted = 0, files = {} },
+  git = { branch = "", added = 0, deleted = 0, files = {}, diff_backend = "crayon" },
   crush = {
     status = "off",
     busy = false,
@@ -13,6 +13,13 @@ local data = {
     pending = nil,
     question = nil,
     messages = {},
+  },
+  lang = {
+    syntax_engine = "auto",
+    treesitter_ast = true,
+  },
+  terminal = {
+    default_layout = "float",
   },
   lsp = {
     inlay_hints = false,
@@ -36,6 +43,10 @@ local data = {
 }
 
 local PERSISTED_KEYS = {
+  "lang.syntax_engine",
+  "lang.treesitter_ast",
+  "terminal.default_layout",
+  "git.diff_backend",
   "lsp.inlay_hints",
   "lsp.diagnostics",
   "edit.format_on_save",
@@ -46,6 +57,23 @@ local PERSISTED_KEYS = {
   "ui.wrap",
   "ui.relativenumber",
   "ui.cmdline_style",
+}
+
+local DEFAULTS = {
+  ["lang.syntax_engine"] = "auto",
+  ["lang.treesitter_ast"] = true,
+  ["terminal.default_layout"] = "float",
+  ["git.diff_backend"] = "crayon",
+  ["lsp.inlay_hints"] = false,
+  ["lsp.diagnostics"] = true,
+  ["edit.format_on_save"] = true,
+  ["explorer.show_hidden"] = false,
+  ["explorer.width"] = 34,
+  ["ui.blame"] = false,
+  ["ui.glamour"] = true,
+  ["ui.wrap"] = false,
+  ["ui.relativenumber"] = true,
+  ["ui.cmdline_style"] = "flat",
 }
 
 local subs = {}
@@ -109,6 +137,17 @@ function M.load_prefs()
     end
   end
   loading = false
+end
+
+function M.reset_prefs()
+  loading = true
+  for _, key in ipairs(PERSISTED_KEYS) do
+    if DEFAULTS[key] ~= nil then
+      M.set(key, DEFAULTS[key])
+    end
+  end
+  loading = false
+  M.save_prefs()
 end
 
 function M.get(key)

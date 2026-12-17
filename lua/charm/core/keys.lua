@@ -110,6 +110,9 @@ local registry = {
   { key = "/", alias = { "sg" }, desc = "live grep", group = "search", run = call("charm.ui.picker", "grep") },
   { key = "sw", desc = "grep word", group = "search", run = grep_word },
   { key = "sr", desc = "resume picker", group = "search", run = call("charm.ui.picker", "resume") },
+  { key = "sR", desc = "find & replace project", group = "search", run = call("charm.ui.replace", "open_project") },
+  { key = "sb", desc = "find & replace buffer", group = "search", run = call("charm.ui.replace", "open_buffer") },
+  { key = "sW", desc = "replace word under cursor", group = "search", run = call("charm.ui.replace", "open_word") },
   { key = "ss", desc = "document symbols", group = "search", run = call("charm.lang.lsp", "symbols") },
   { key = "sS", desc = "workspace symbols", group = "search", run = call("charm.lang.lsp", "workspace_symbols") },
   { key = "sd", desc = "buffer diagnostics", group = "search", run = call("charm.ui.picker", "diagnostics", { bufnr = 0 }) },
@@ -143,7 +146,25 @@ local registry = {
   -- Windows
   { key = "-", alias = { "ws" }, desc = "horizontal split", group = "window", run = call("charm.core.layout", "split_h") },
   { key = "|", alias = { "wv" }, desc = "vertical split", group = "window", run = call("charm.core.layout", "split_v") },
+  { key = "wh", desc = "window left", group = "window", run = call("charm.core.layout", "nav", "h") },
+  { key = "wj", desc = "window down", group = "window", run = call("charm.core.layout", "nav", "j") },
+  { key = "wk", desc = "window up", group = "window", run = call("charm.core.layout", "nav", "k") },
+  { key = "wl", desc = "window right", group = "window", run = call("charm.core.layout", "nav", "l") },
+  { key = "wH", desc = "move window left", group = "window", run = call("charm.core.layout", "move", "h") },
+  { key = "wJ", desc = "move window down", group = "window", run = call("charm.core.layout", "move", "j") },
+  { key = "wK", desc = "move window up", group = "window", run = call("charm.core.layout", "move", "k") },
+  { key = "wL", desc = "move window right", group = "window", run = call("charm.core.layout", "move", "l") },
+  { key = "wx", desc = "swap with next window", group = "window", run = call("charm.core.layout", "swap", 1) },
+  { key = "wX", desc = "swap with prev window", group = "window", run = call("charm.core.layout", "swap", -1) },
+  { key = "wr", desc = "rotate windows", group = "window", run = call("charm.core.layout", "rotate") },
+  { key = "w+", desc = "taller window", group = "window", run = call("charm.core.layout", "resize", "up", 4) },
+  { key = "w-", desc = "shorter window", group = "window", run = call("charm.core.layout", "resize", "down", 4) },
+  { key = "w>", desc = "wider window", group = "window", run = call("charm.core.layout", "resize", "right", 6) },
+  { key = "w<", desc = "narrower window", group = "window", run = call("charm.core.layout", "resize", "left", 6) },
+  { key = "wp", desc = "pick window", group = "window", run = call("charm.core.layout", "pick_win") },
   { key = "wd", desc = "close window", group = "window", run = call("charm.core.layout", "close_win") },
+  { key = "wo", desc = "close other windows", group = "window", run = call("charm.core.layout", "close_others") },
+  { key = "wt", desc = "break window to tab", group = "window", run = call("charm.core.layout", "break_to_tab") },
   { key = "wm", desc = "zoom / restore window", group = "window", run = call("charm.core.layout", "zoom") },
   { key = "w=", desc = "equalize splits", group = "window", run = call("charm.core.layout", "equalize") },
   { key = "ww", desc = "switch window", group = "window", run = function() vim.cmd("wincmd w") end },
@@ -176,6 +197,8 @@ local registry = {
   { key = "dO", desc = "step over", group = "debug", run = call("charm.lang.dap", "step_over") },
   { key = "dC", desc = "run to cursor", group = "debug", run = call("charm.lang.dap", "run_to_cursor") },
   { key = "de", desc = "evaluate expression", group = "debug", run = call("charm.lang.dap", "eval") },
+  { key = "dh", desc = "debug hover value", group = "debug", run = call("charm.lang.dap", "hover") },
+  { key = "dw", desc = "add watch expression", group = "debug", run = call("charm.lang.dap", "add_watch") },
   { key = "du", desc = "toggle debug UI", group = "debug", run = call("charm.lang.dap", "toggle_ui") },
   { key = "dt", desc = "terminate debug", group = "debug", run = call("charm.lang.dap", "terminate") },
   { key = "dr", desc = "restart debug", group = "debug", run = call("charm.lang.dap", "restart") },
@@ -193,9 +216,11 @@ local registry = {
   { key = "gb", desc = "blame line", group = "git", run = call("charm.tools.git", "blame_line") },
 
   -- Terminal
-  { key = "tt", desc = "floating terminal", group = "term", run = call("charm.tools.terminal", "toggle_float") },
-  { key = "th", desc = "horizontal terminal", group = "term", run = call("charm.tools.terminal", "toggle_horizontal") },
-  { key = "tv", desc = "vertical terminal", group = "term", run = call("charm.tools.terminal", "toggle_vertical") },
+  { key = "tt", desc = "toggle floating terminal", group = "term", run = call("charm.tools.terminal", "toggle_float") },
+  { key = "th", desc = "new horizontal terminal", group = "term", run = call("charm.tools.terminal", "new_horizontal") },
+  { key = "tv", desc = "new vertical terminal", group = "term", run = call("charm.tools.terminal", "new_vertical") },
+  { key = "tH", desc = "hide all terminals", group = "term", run = call("charm.tools.terminal", "hide_all") },
+  { key = "tV", desc = "toggle vertical terminal", group = "term", run = call("charm.tools.terminal", "toggle_vertical") },
   { key = "tn", desc = "new terminal", group = "term", run = call("charm.tools.terminal", "new") },
   { key = "tl", desc = "cycle terminal layout", group = "term", run = call("charm.tools.terminal", "cycle_layout") },
   { key = "tr", desc = "rename terminal", group = "term", run = call("charm.tools.terminal", "rename") },
@@ -241,7 +266,8 @@ local registry = {
   { key = "av", mode = "v", desc = "send selection to crush", group = "crush", run = call("charm.tools.crush", "send_selection") },
   { key = "ad", desc = "send diagnostics to crush", group = "crush", run = call("charm.tools.crush", "send_diagnostics") },
 
-  -- Markdown / Glow
+  -- Markdown / Glow & Browser
+  { key = "B", desc = "web browser", group = "tools", run = call("charm.tools.browser", "open") },
   { key = "M", alias = { "mr" }, desc = "glow reader", group = "glow", run = call("charm.tools.glow", "read") },
   { key = "ms", desc = "glow markdown stash", group = "glow", run = call("charm.tools.glow", "stash") },
   {
@@ -337,18 +363,10 @@ local registry = {
       return state.get("ui.relativenumber") == true
     end,
   },
-  {
-    key = "uc",
-    desc = "cmdline popup style",
-    group = "ui",
-    run = call("charm.ui.cmdline", "cycle_style"),
-    state = function()
-      return state.get("ui.cmdline_style") or "flat"
-    end,
-  },
   { key = "uu", desc = "undo tree", group = "ui", run = call("charm.core.edit", "undo") },
   { key = "uy", desc = "yank relative path", group = "ui", run = call("charm.core.edit", "yank_path") },
   { key = "uD", desc = "dashboard", group = "ui", run = call("charm.ui.dashboard", "open") },
+  { key = "uS", desc = "settings dashboard", group = "ui", run = call("charm.ui.settings", "open") },
 
   -- Help
   { key = "?", desc = "help", group = "help", run = call("charm.ui.help", "open") },
@@ -545,7 +563,19 @@ function M.setup()
   vim.api.nvim_create_user_command("CharmNotifications", call("charm.ui.notify", "view_history"), {})
   vim.api.nvim_create_user_command("CharmDebug", call("charm.lang.dap", "toggle_ui"), {})
   vim.api.nvim_create_user_command("CharmMenu", call("charm.ui.menu", "open"), {})
+  vim.api.nvim_create_user_command("CharmBrowse", function(o)
+    local ok, browser = pcall(require, "charm.tools.browser")
+    if ok and type(browser.open) == "function" then
+      browser.open(o.args ~= "" and o.args or nil)
+    end
+  end, { nargs = "?" })
   vim.api.nvim_create_user_command("CharmTSInfo", call("charm.lang.treesitter", "info"), {})
+  vim.api.nvim_create_user_command("CharmSettings", function(o)
+    local ok, settings = pcall(require, "charm.ui.settings")
+    if ok and type(settings.open) == "function" then
+      settings.open(o.args ~= "" and o.args or nil)
+    end
+  end, { nargs = "?" })
 
   -- LazyVim-style Crush Which-Key dispatcher (owns Normal-mode <leader> with nowait)
   require("charm.ui.whichkey").setup(GROUPS, registry, { menu = M.menu })

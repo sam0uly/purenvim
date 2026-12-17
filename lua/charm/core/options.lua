@@ -32,6 +32,7 @@ function M.setup()
   vim.g.maplocalleader = " "
   vim.g.loaded_netrw = 1
   vim.g.loaded_netrwPlugin = 1
+  pcall(vim.cmd, "syntax off")
 
   augment_path()
 
@@ -50,6 +51,7 @@ function M.setup()
   vim.opt.smoothscroll = true
   vim.opt.mouse = "a"
   vim.opt.mousescroll = "ver:3,hor:6"
+  vim.opt.mousemoveevent = true
   vim.opt.breakindent = true
   vim.opt.conceallevel = 2
   vim.opt.showmode = false

@@ -263,6 +263,142 @@ function M.nav(dir)
   vim.cmd("wincmd " .. dir)
 end
 
+function M.move(dir)
+  local cur = vim.api.nvim_get_current_win()
+  if M.is_float_win(cur) then
+    return
+  end
+  pcall(vim.cmd, "wincmd " .. dir:upper())
+end
+
+function M.swap(delta)
+  local wins = M.editor_wins()
+  if #wins < 2 then
+    return
+  end
+  local cur = vim.api.nvim_get_current_win()
+  local idx = 1
+  for i, w in ipairs(wins) do
+    if w == cur then
+      idx = i
+      break
+    end
+  end
+  local other = wins[((idx - 1 + (delta or 1)) % #wins) + 1]
+  if other == cur then
+    return
+  end
+  local b1 = vim.api.nvim_win_get_buf(cur)
+  local b2 = vim.api.nvim_win_get_buf(other)
+  local c1 = vim.api.nvim_win_get_cursor(cur)
+  local c2 = vim.api.nvim_win_get_cursor(other)
+  vim.api.nvim_win_set_buf(cur, b2)
+  vim.api.nvim_win_set_buf(other, b1)
+  pcall(vim.api.nvim_win_set_cursor, cur, c2)
+  pcall(vim.api.nvim_win_set_cursor, other, c1)
+  vim.api.nvim_set_current_win(other)
+end
+
+function M.rotate()
+  local cur = vim.api.nvim_get_current_win()
+  if M.is_float_win(cur) then
+    return
+  end
+  pcall(vim.cmd, "wincmd r")
+end
+
+function M.resize(dir, amount)
+  local cur = vim.api.nvim_get_current_win()
+  if M.is_float_win(cur) then
+    return
+  end
+  amount = amount or 4
+  if dir == "up" or dir == "+" then
+    pcall(vim.cmd, "resize +" .. amount)
+  elseif dir == "down" or dir == "-" then
+    pcall(vim.cmd, "resize -" .. amount)
+  elseif dir == "right" or dir == ">" then
+    pcall(vim.cmd, "vertical resize +" .. amount)
+  elseif dir == "left" or dir == "<" then
+    pcall(vim.cmd, "vertical resize -" .. amount)
+  end
+end
+
+function M.close_others()
+  local cur = M.ensure_editor_win()
+  for _, w in ipairs(M.editor_wins()) do
+    if w ~= cur and vim.api.nvim_win_is_valid(w) then
+      pcall(vim.api.nvim_win_close, w, false)
+    end
+  end
+end
+
+function M.break_to_tab()
+  local cur = vim.api.nvim_get_current_win()
+  if M.is_float_win(cur) or M.is_panel_win(cur) then
+    return
+  end
+  pcall(vim.cmd, "wincmd T")
+end
+
+function M.pick_win()
+  local wins = {}
+  for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+    if not M.is_float_win(w) then
+      wins[#wins + 1] = w
+    end
+  end
+  if #wins <= 1 then
+    return
+  end
+  local labels = "ASDFGHJKLQWERTYUIOP"
+  local overlays = {}
+  local map = {}
+  for i, w in ipairs(wins) do
+    local ch = labels:sub(i, i)
+    if ch == "" then
+      break
+    end
+    map[ch:lower()] = w
+    local ww = vim.api.nvim_win_get_width(w)
+    local wh = vim.api.nvim_win_get_height(w)
+    local b = vim.api.nvim_create_buf(false, true)
+    vim.bo[b].buftype = "nofile"
+    vim.bo[b].bufhidden = "wipe"
+    vim.api.nvim_buf_set_lines(b, 0, -1, false, { "  " .. ch .. "  " })
+    local ok, ow = pcall(vim.api.nvim_open_win, b, false, {
+      relative = "win",
+      win = w,
+      row = math.max(0, math.floor(wh / 2) - 1),
+      col = math.max(0, math.floor((ww - 5) / 2)),
+      width = 5,
+      height = 1,
+      style = "minimal",
+      border = "rounded",
+      focusable = false,
+      zindex = 90,
+      noautocmd = true,
+    })
+    if ok then
+      vim.wo[ow].winhighlight = "Normal:CharmSelect,FloatBorder:FloatBorder"
+      overlays[#overlays + 1] = ow
+    end
+  end
+  pcall(vim.cmd.redraw)
+  local ok_ch, key = pcall(vim.fn.getcharstr)
+  for _, ow in ipairs(overlays) do
+    if vim.api.nvim_win_is_valid(ow) then
+      pcall(vim.api.nvim_win_close, ow, true)
+    end
+  end
+  if ok_ch and key then
+    local target = map[key:lower()]
+    if target and vim.api.nvim_win_is_valid(target) then
+      vim.api.nvim_set_current_win(target)
+    end
+  end
+end
+
 function M.close_win()
   local cur = vim.api.nvim_get_current_win()
   local buf = vim.api.nvim_win_get_buf(cur)
