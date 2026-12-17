@@ -499,6 +499,11 @@ function M.apply()
     hl("CharmChip" .. i, { fg = s.on, bg = c, bold = true })
     hl("CharmWord" .. i, { fg = c, bg = bg, bold = true })
   end
+  local proj_from, proj_to = s.focus or t.hazy, s.operator or t.salmon
+  for i = 0, 23 do
+    local c = util.mix(proj_from, proj_to, i / 23)
+    hl("CharmProj" .. i, { fg = s.ink, bg = c, bold = true })
+  end
   for i = 0, 11 do
     local c = util.mix(s.primary, t.dolly, i / 11)
     hl("CharmSlash" .. i, { fg = c, bg = bg })

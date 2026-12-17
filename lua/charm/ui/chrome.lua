@@ -472,26 +472,39 @@ function M.tabline()
       local git_ok, git = pcall(require, "charm.tools.git")
       local root = exp_root or (git_ok and type(git.root) == "function" and git.root()) or vim.fn.getcwd()
       local project_name = vim.fn.fnamemodify(root, ":t")
-      local fic = icons.for_dir(project_name, true)
-      local fkic = fic.svg and kitty.get(fic.svg, redraw_tab) or nil
-      local ficon_text = fkic and fkic.text or fic.glyph
-      local ficon_hl = fkic and fkic.hl or fic.group
-      local ficon_w = fkic and fkic.width or util.display_width(fic.glyph)
+      if project_name == "" then
+        project_name = root
+      end
 
-      local prefix_w = 2 + ficon_w + 1
-      local avail = math.max(1, exp_w - prefix_w)
-      local shown_proj = util.truncate(project_name, avail)
-      local shown_w = util.display_width(shown_proj)
-      local pad_w = math.max(0, exp_w - prefix_w - shown_w)
+      local g = state.get("git") or {}
+      local branch = g.branch or ""
+      local right_meta = ""
+      if branch ~= "" then
+        right_meta = " " .. branch
+      end
 
-      head = "%@v:lua.charm_click_project@%#TabLineFill#  %#"
-        .. ficon_hl
-        .. "#"
-        .. util.stl(ficon_text)
-        .. "%#TabLineFill# %#CharmPrimary#"
-        .. util.stl(shown_proj)
-        .. "%#TabLineFill#"
-        .. string.rep(" ", pad_w)
+      -- Build Twig-style full-cell gradient project pill (no folder icon)
+      local inner = math.max(1, exp_w - 2)
+      local left_text = project_name
+      local pill_plain
+      if right_meta ~= "" and util.display_width(left_text) + util.display_width(right_meta) + 3 <= inner then
+        local gap = inner - util.display_width(left_text) - util.display_width(right_meta)
+        pill_plain = " " .. left_text .. string.rep(" ", gap) .. right_meta .. " "
+      else
+        local shown_proj = util.truncate(left_text, inner)
+        pill_plain = " " .. util.pad(shown_proj, inner) .. " "
+      end
+
+      local chars = util.chars(pill_plain)
+      local n = #chars
+      local grad_parts = {}
+      for i, ch in ipairs(chars) do
+        local idx = n <= 1 and 0 or math.floor((i - 1) * 23 / (n - 1))
+        grad_parts[#grad_parts + 1] = "%#CharmProj" .. idx .. "#" .. util.stl(ch)
+      end
+
+      head = "%@v:lua.charm_click_project@"
+        .. table.concat(grad_parts)
         .. "%X%#CharmBorder#│%#TabLineFill# "
       head_w = exp_w + 2
     else

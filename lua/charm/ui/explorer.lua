@@ -416,7 +416,7 @@ paint = function(focus_path)
     end
   end
 
-  vim.wo[view.win].winbar = ""
+  vim.wo[view.win].winbar = " "
   vim.wo[view.win].cursorline = true
   rail()
 end
@@ -792,7 +792,7 @@ function M.open(root)
 
   if is_open() then
     vim.wo[view.win].winfixwidth = true
-    vim.wo[view.win].winbar = ""
+    vim.wo[view.win].winbar = " "
     if root and target_cwd ~= view.cwd then
       view.cwd = target_cwd
       view.filter = nil
@@ -826,7 +826,7 @@ function M.open(root)
   vim.wo[win].signcolumn = "no"
   vim.wo[win].winfixwidth = true
   vim.wo[win].statuscolumn = ""
-  vim.wo[win].winbar = ""
+  vim.wo[win].winbar = " "
   vim.wo[win].wrap = false
   vim.wo[win].winhighlight = "Normal:CharmFloat,EndOfBuffer:CharmFloat,WinSeparator:CharmBorderFocus,CursorLine:CursorLine"
 
