@@ -281,7 +281,7 @@ paint = function(focus_path)
   local offset = view.header_lines
   for i, row in ipairs(view.rows) do
     local line_idx = i + offset
-    local indent = string.rep("  ", row.depth)
+    local indent = string.rep("   ", row.depth)
     local ic = row.dir and icons.for_dir(row.name, row.open) or icons.for_path(row.path)
     local kic = ic.svg and kitty.get(ic.svg, schedule_repaint) or nil
     local icon_text = kic and kic.text or ic.glyph

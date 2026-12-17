@@ -403,44 +403,15 @@ local function schedule_redraw()
 end
 
 local function transmit(svg_name, png_path)
-  local f = io.open(png_path, "rb")
-  if not f then
+  if not png_ready(png_path) then
     return nil
   end
-  local raw = f:read("*a")
-  f:close()
-  if not raw or #raw < 8 then
-    return nil
-  end
-
   local id = alloc_id(svg_name)
   local hl, hl_sel = ensure_hl(id)
-  local encoded = b64(raw)
-  local chunk_size = 4096
-  local len = #encoded
-
-  if len <= chunk_size then
-    local seq = string.format("\27_Ga=T,f=100,t=d,U=1,i=%d,c=2,r=1,q=2;%s\27\\", id, encoded)
-    pcall(vim.api.nvim_ui_send, seq)
-  else
-    local pos = 1
-    local first = true
-    while pos <= len do
-      local next_pos = math.min(len, pos + chunk_size - 1)
-      local more = next_pos < len and 1 or 0
-      local part = encoded:sub(pos, next_pos)
-      local seq
-      if first then
-        seq = string.format("\27_Ga=T,f=100,t=d,U=1,i=%d,c=2,r=1,m=%d,q=2;%s\27\\", id, more, part)
-        first = false
-      else
-        seq = string.format("\27_Gm=%d,q=2;%s\27\\", more, part)
-      end
-      pcall(vim.api.nvim_ui_send, seq)
-      pos = next_pos + 1
-    end
-  end
-
+  -- Use compact t=f (~110 bytes) so individual icon transmissions never hit PTY/APC limits
+  local payload = b64(png_path)
+  local seq = string.format("\27_Ga=T,f=100,t=f,U=1,i=%d,c=2,r=1,q=2;%s\27\\", id, payload)
+  pcall(vim.api.nvim_ui_send, seq)
   local entry = { id = id, hl = hl, hl_sel = hl_sel }
   transmitted[svg_name] = entry
   return entry
