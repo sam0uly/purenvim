@@ -15,7 +15,9 @@ local view = {
 }
 
 local ns = vim.api.nvim_create_namespace("charm_explorer")
+local hover_ns = vim.api.nvim_create_namespace("charm_explorer_hover")
 local rail_id = 1
+local hover_lnum = nil
 local au_group = vim.api.nvim_create_augroup("charm_explorer_events", { clear = true })
 local repaint_timer = nil
 
@@ -287,7 +289,7 @@ paint = function(focus_path)
 
     local name = row.dir and (row.name .. "/") or row.name
     local prefix = "  " .. indent
-    local icon_col = #prefix
+    local icon_col = 2 + #indent
     local name_col = icon_col + #icon_text + 1
     lines[line_idx] = prefix .. icon_text .. " " .. name
 
@@ -350,11 +352,11 @@ paint = function(focus_path)
     local l0 = line_idx - 1
     local row = m.row
 
-    -- Icon (Kitty PNG placeholder or Nerd Font glyph)
+    -- Icon (Kitty PNG placeholder or Nerd Font glyph; high priority so CursorLine never clobbers Kitty ID fg)
     vim.api.nvim_buf_set_extmark(view.buf, ns, l0, m.icon_col, {
       end_col = m.icon_col + m.icon_len,
       hl_group = m.icon_hl,
-      priority = 40,
+      priority = 300,
     })
 
     -- Git status & diagnostics
@@ -412,6 +414,7 @@ paint = function(focus_path)
   end
 
   vim.wo[view.win].winbar = ""
+  vim.wo[view.win].cursorline = true
   rail()
 end
 
@@ -438,6 +441,52 @@ local function current_row()
     return nil, lnum
   end
   return view.rows[idx], lnum
+end
+
+function M.row_at(lnum)
+  if not is_open() or not lnum then
+    return nil
+  end
+  local idx = lnum - view.header_lines
+  if idx < 1 or idx > #view.rows then
+    return nil
+  end
+  local row = view.rows[idx]
+  if not row then
+    return nil
+  end
+  return {
+    name = row.name,
+    path = row.path,
+    dir = row.dir == true,
+    open = row.open == true,
+  }
+end
+
+local function clear_hover()
+  hover_lnum = nil
+  if view.buf and vim.api.nvim_buf_is_valid(view.buf) then
+    pcall(vim.api.nvim_buf_clear_namespace, view.buf, hover_ns, 0, -1)
+  end
+end
+
+local function set_hover(lnum)
+  if not is_open() then
+    return
+  end
+  if not lnum or not M.row_at(lnum) then
+    clear_hover()
+    return
+  end
+  if hover_lnum == lnum then
+    return
+  end
+  hover_lnum = lnum
+  pcall(vim.api.nvim_buf_clear_namespace, view.buf, hover_ns, 0, -1)
+  pcall(vim.api.nvim_buf_set_extmark, view.buf, hover_ns, lnum - 1, 0, {
+    line_hl_group = "CursorLine",
+    priority = 30,
+  })
 end
 
 local function open_file(path, mode)
@@ -511,6 +560,7 @@ local function open_help()
     { "h", "collapse folder or jump to parent" },
     { "v / s / t", "open in vsplit / split / tab" },
     { "a", "new file (trailing / for folder)" },
+    { "A", "new file/folder at project root" },
     { "r", "rename entry" },
     { "d", "delete entry" },
     { "c", "copy full path" },
@@ -551,22 +601,19 @@ local function open_help()
   end
 end
 
-local function create_entry()
-  local row = current_row()
-  local base_dir = view.cwd
-  if row then
-    base_dir = row.dir and row.path or vim.fs.dirname(row.path)
-  end
+local function create_in_dir(base_dir, is_folder)
+  local target_base = norm(base_dir or view.cwd or vim.fn.getcwd())
+  local prompt = is_folder and "new folder" or "new file (trailing / for dir)"
   require("charm.ui.input").ask({
-    prompt = "new file (trailing / for dir)",
+    prompt = prompt,
     default = "",
   }, function(input)
     if not input or vim.trim(input) == "" then
       return
     end
     local clean = vim.trim(input):gsub("^/+", "")
-    local is_dir = clean:sub(-1) == "/"
-    local target = norm(base_dir .. "/" .. clean)
+    local is_dir = is_folder or clean:sub(-1) == "/"
+    local target = norm(target_base .. "/" .. clean)
     if is_dir then
       vim.fn.mkdir(target, "p")
     else
@@ -575,7 +622,7 @@ local function create_entry()
         vim.fn.writefile({}, target)
       end
     end
-    expanded[base_dir] = true
+    expanded[target_base] = true
     local p = norm(vim.fs.dirname(target))
     while p ~= "" and #p >= #norm(view.cwd) do
       expanded[p] = true
@@ -587,6 +634,53 @@ local function create_entry()
     rebuild(target)
     require("charm.ui.notify").push("created " .. util.relpath(target, view.cwd), "okay")
   end)
+end
+
+local function create_entry()
+  local row = current_row()
+  local base_dir = view.cwd
+  if row then
+    base_dir = row.dir and row.path or vim.fs.dirname(row.path)
+  end
+  create_in_dir(base_dir, false)
+end
+
+function M.root()
+  return view.cwd
+end
+
+function M.create_in(base_dir, is_folder)
+  if not is_open() then
+    return
+  end
+  create_in_dir(base_dir or view.cwd, is_folder == true)
+end
+
+function M.create_in_root(is_folder)
+  if not is_open() then
+    M.open()
+  end
+  create_in_dir(view.cwd, is_folder == true)
+end
+
+function M.focus_root()
+  if not is_open() then
+    M.open()
+    return
+  end
+  vim.api.nvim_set_current_win(view.win)
+  local max_l = vim.api.nvim_buf_line_count(view.buf)
+  local target = math.max(1, math.min(max_l, view.header_lines + 1))
+  pcall(vim.api.nvim_win_set_cursor, view.win, { target, 0 })
+  rail()
+end
+
+function M.collapse_all()
+  if not is_open() then
+    return
+  end
+  expanded = {}
+  rebuild()
 end
 
 local function rename_entry()
@@ -657,6 +751,22 @@ local function toggle_hidden()
   require("charm.ui.notify").push("hidden files " .. (val and "shown" or "hidden"), "info")
 end
 
+function M.toggle_hidden()
+  toggle_hidden()
+end
+
+function M.refresh()
+  if not is_open() then
+    return
+  end
+  require("charm.tools.git").refresh(true, function()
+    if is_open() then
+      rebuild()
+    end
+  end)
+  rebuild()
+end
+
 function M.win_width()
   if is_open() then
     return vim.api.nvim_win_get_width(view.win)
@@ -711,7 +821,6 @@ function M.open(root)
   vim.wo[win].number = false
   vim.wo[win].relativenumber = false
   vim.wo[win].signcolumn = "no"
-  vim.wo[win].cursorline = true
   vim.wo[win].winfixwidth = true
   vim.wo[win].statuscolumn = ""
   vim.wo[win].winbar = ""
@@ -721,6 +830,13 @@ function M.open(root)
   view.win = win
   view.buf = buf
   paint()
+  vim.wo[win].cursorline = true
+
+  vim.defer_fn(function()
+    if is_open() then
+      paint()
+    end
+  end, 60)
 
   local opts = { buffer = buf, nowait = true, silent = true }
   vim.keymap.set("n", "<CR>", toggle_row, opts)
@@ -746,6 +862,9 @@ function M.open(root)
     end
   end, opts)
   vim.keymap.set("n", "a", create_entry, opts)
+  vim.keymap.set("n", "A", function()
+    M.create_in_root(false)
+  end, opts)
   vim.keymap.set("n", "r", rename_entry, opts)
   vim.keymap.set("n", "d", delete_entry, opts)
   vim.keymap.set("n", "c", copy_path, opts)
@@ -773,6 +892,78 @@ function M.open(root)
     end
     require("charm.core.layout").ensure_editor_win()
   end, opts)
+  vim.keymap.set("n", "<MouseMove>", function()
+    local pos = vim.fn.getmousepos()
+    if pos and pos.winid == view.win and pos.line and pos.line > 0 then
+      set_hover(pos.line)
+    else
+      clear_hover()
+    end
+  end, opts)
+  vim.keymap.set("n", "<LeftMouse>", function()
+    local pos = vim.fn.getmousepos()
+    if not pos or not pos.winid or pos.winid == 0 then
+      return
+    end
+    if pos.winid ~= view.win then
+      clear_hover()
+      if vim.api.nvim_win_is_valid(pos.winid) then
+        pcall(vim.api.nvim_set_current_win, pos.winid)
+        if pos.line and pos.line > 0 then
+          local tbuf = vim.api.nvim_win_get_buf(pos.winid)
+          local max_l = vim.api.nvim_buf_line_count(tbuf)
+          local line = math.max(1, math.min(pos.line, max_l))
+          local col = math.max(0, (pos.column or 1) - 1)
+          pcall(vim.api.nvim_win_set_cursor, pos.winid, { line, col })
+        end
+      end
+      return
+    end
+    if not is_open() or not pos.line or pos.line < 1 then
+      return
+    end
+    pcall(vim.api.nvim_set_current_win, view.win)
+    local max_l = vim.api.nvim_buf_line_count(view.buf)
+    local target = math.max(1, math.min(pos.line, max_l))
+    pcall(vim.api.nvim_win_set_cursor, view.win, { target, 0 })
+    local row = M.row_at(target)
+    if not row then
+      return
+    end
+    if row.dir then
+      expanded[row.path] = not expanded[row.path]
+      rebuild(row.path)
+    else
+      open_file(row.path, "edit")
+    end
+  end, opts)
+
+  local function page_tree(dir)
+    if not is_open() then
+      return
+    end
+    local max_l = vim.api.nvim_buf_line_count(view.buf)
+    if max_l < 1 then
+      return
+    end
+    local min_l = math.min(view.header_lines + 1, max_l)
+    local step = math.max(1, vim.api.nvim_win_get_height(view.win) - 2)
+    local cur = vim.api.nvim_win_get_cursor(view.win)[1]
+    local target = math.max(min_l, math.min(max_l, cur + dir * step))
+    pcall(vim.api.nvim_win_set_cursor, view.win, { target, 0 })
+    rail()
+  end
+  vim.keymap.set("n", "<PageDown>", function()
+    page_tree(1)
+  end, opts)
+  vim.keymap.set("n", "<PageUp>", function()
+    page_tree(-1)
+  end, opts)
+
+  vim.api.nvim_create_autocmd({ "BufLeave", "WinLeave" }, {
+    buffer = buf,
+    callback = clear_hover,
+  })
 
   vim.api.nvim_create_autocmd("CursorMoved", {
     buffer = buf,
@@ -782,6 +973,15 @@ function M.open(root)
       end
       pcall(vim.api.nvim_buf_del_extmark, view.buf, ns, rail_id)
       rail()
+    end,
+  })
+
+  vim.api.nvim_create_autocmd("BufWinEnter", {
+    buffer = buf,
+    callback = function()
+      if is_open() then
+        schedule_repaint()
+      end
     end,
   })
 

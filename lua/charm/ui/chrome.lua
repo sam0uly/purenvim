@@ -457,23 +457,6 @@ function M.tabline()
       end
     end
 
-    local git_ok, git = pcall(require, "charm.tools.git")
-    local root = (git_ok and type(git.root) == "function" and git.root()) or vim.fn.getcwd()
-    local project_name = vim.fn.fnamemodify(root, ":t")
-
-    local head, head_w
-    if exp_w > 0 then
-      local label = util.pad("  " .. util.truncate(project_name, math.max(4, exp_w - 3)), exp_w)
-      head = "%#TabLineFill#%#CharmSection#" .. util.stl(label) .. "%#CharmBorder#│%#TabLineFill# "
-      head_w = exp_w + 2
-    else
-      local label = "  " .. util.truncate(project_name, 24) .. " "
-      head = "%#CharmSection#" .. util.stl(label) .. "%#CharmTabSep#│ %#TabLineFill#"
-      head_w = util.display_width(label) + 2
-    end
-
-    local cur = vim.api.nvim_get_current_buf()
-    local bufs = vim.fn.getbufinfo({ buflisted = 1 })
     local icons = require("charm.theme.icons")
     local kitty = require("charm.theme.kitty")
     local function redraw_tab()
@@ -481,6 +464,43 @@ function M.tabline()
         pcall(vim.cmd.redrawtabline)
       end
     end
+
+    local head, head_w
+    if exp_w > 0 then
+      local exp_ok2, exp2 = pcall(require, "charm.ui.explorer")
+      local exp_root = exp_ok2 and type(exp2.root) == "function" and exp2.root() or nil
+      local git_ok, git = pcall(require, "charm.tools.git")
+      local root = exp_root or (git_ok and type(git.root) == "function" and git.root()) or vim.fn.getcwd()
+      local project_name = vim.fn.fnamemodify(root, ":t")
+      local fic = icons.for_dir(project_name, true)
+      local fkic = fic.svg and kitty.get(fic.svg, redraw_tab) or nil
+      local ficon_text = fkic and fkic.text or fic.glyph
+      local ficon_hl = fkic and fkic.hl or fic.group
+      local ficon_w = fkic and fkic.width or util.display_width(fic.glyph)
+
+      local prefix_w = 2 + ficon_w + 1
+      local avail = math.max(1, exp_w - prefix_w)
+      local shown_proj = util.truncate(project_name, avail)
+      local shown_w = util.display_width(shown_proj)
+      local pad_w = math.max(0, exp_w - prefix_w - shown_w)
+
+      head = "%@v:lua.charm_click_project@%#TabLineFill#  %#"
+        .. ficon_hl
+        .. "#"
+        .. util.stl(ficon_text)
+        .. "%#TabLineFill# %#CharmPrimary#"
+        .. util.stl(shown_proj)
+        .. "%#TabLineFill#"
+        .. string.rep(" ", pad_w)
+        .. "%X%#CharmBorder#│%#TabLineFill# "
+      head_w = exp_w + 2
+    else
+      head = "%#TabLineFill#  "
+      head_w = 2
+    end
+
+    local cur = vim.api.nvim_get_current_buf()
+    local bufs = vim.fn.getbufinfo({ buflisted = 1 })
     local items = {}
 
     for _, info in ipairs(bufs) do
@@ -666,6 +686,19 @@ function M.click_buf(minwid, _, button)
   layout.open_buf(minwid)
 end
 
+function M.click_project(_, _, button)
+  if button == "r" then
+    require("charm.ui.menu").open({ mouse = true, area = "project_root" })
+    return
+  end
+  local exp = require("charm.ui.explorer")
+  if type(exp.focus_root) == "function" then
+    exp.focus_root()
+  else
+    exp.open()
+  end
+end
+
 function M.zen()
   local next_zen = not is_zen()
   state.set("ui.zen", next_zen)
@@ -699,6 +732,9 @@ end
 function M.setup()
   _G.charm_click_buf = function(minwid, clicks, button, mods)
     M.click_buf(minwid, clicks, button, mods)
+  end
+  _G.charm_click_project = function(minwid, clicks, button, mods)
+    M.click_project(minwid, clicks, button, mods)
   end
   _G.charm_close_buf = function(minwid)
     M.close_buf(minwid)

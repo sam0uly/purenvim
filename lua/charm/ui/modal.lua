@@ -206,24 +206,50 @@ function M.confirm(opts, on_choice)
     return nil
   end
 
+  local button_spans = {}
+
   local function render_buttons()
     if not vim.api.nvim_buf_is_valid(buf) then
       return
     end
     vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+    button_spans = {}
     local chunks = { { " ", "CharmFloat" } }
+    local col = 2
     for i, b in ipairs(buttons) do
       if i > 1 then
         chunks[#chunks + 1] = { "  ", "CharmFloat" }
+        col = col + 2
       end
       local is_sel = i == selected
       local hl = "CharmPill"
       if is_sel then
         hl = b.danger and "CharmOops" or "CharmSelect"
       end
-      chunks[#chunks + 1] = { " " .. b.label .. " ", hl }
+      local text = " " .. b.label .. " "
+      local w = util.display_width(text)
+      button_spans[#button_spans + 1] = {
+        start_col = col,
+        end_col = col + w - 1,
+        index = i,
+      }
+      col = col + w
+      chunks[#chunks + 1] = { text, hl }
     end
     float.render_line_chunks(buf, ns, btn_row, chunks, { priority = 100 })
+  end
+
+  local function button_at(pos)
+    if pos.winid ~= win or pos.winrow ~= btn_row + 1 then
+      return nil
+    end
+    local col = pos.wincol or 0
+    for _, span in ipairs(button_spans) do
+      if col >= span.start_col and col <= span.end_col then
+        return span.index
+      end
+    end
+    return nil
   end
 
   local function step(delta)
@@ -246,6 +272,29 @@ function M.confirm(opts, on_choice)
   map("<Esc>", function() finish(custom_buttons and nil or false) end)
   map("q", function() finish(custom_buttons and nil or false) end)
   map("<C-c>", function() finish(custom_buttons and nil or false) end)
+
+  map("<MouseMove>", function()
+    local pos = vim.fn.getmousepos()
+    local idx = button_at(pos)
+    if idx and idx ~= selected then
+      selected = idx
+      render_buttons()
+    end
+  end)
+
+  map("<LeftMouse>", function()
+    local pos = vim.fn.getmousepos()
+    if pos.winid ~= win then
+      finish(custom_buttons and nil or false)
+      return
+    end
+    local idx = button_at(pos)
+    if idx then
+      selected = idx
+      render_buttons()
+      finish(buttons[selected].value)
+    end
+  end)
 
   for _, b in ipairs(buttons) do
     if b.key and b.key ~= "" then
@@ -321,14 +370,45 @@ function M.viewer(opts)
     end)
   end
 
-  vim.keymap.set("n", "y", function()
+  local function scroll_viewer(delta)
+    if not vim.api.nvim_win_is_valid(win) or not vim.api.nvim_buf_is_valid(buf) then
+      return
+    end
+    local total = vim.api.nvim_buf_line_count(buf)
+    if total == 0 then
+      return
+    end
+    local cur = vim.api.nvim_win_get_cursor(win)[1]
+    local target = math.max(1, math.min(total, cur + delta))
+    pcall(vim.api.nvim_win_set_cursor, win, { target, 0 })
+  end
+
+  local function page_step()
+    if vim.api.nvim_win_is_valid(win) then
+      return math.max(1, vim.api.nvim_win_get_height(win) - 1)
+    end
+    return 10
+  end
+
+  local function vmap(lhs, rhs)
+    vim.keymap.set("n", lhs, rhs, { buffer = buf, nowait = true, silent = true })
+  end
+
+  vmap("<PageDown>", function() scroll_viewer(page_step()) end)
+  vmap("<C-f>", function() scroll_viewer(page_step()) end)
+  vmap("<PageUp>", function() scroll_viewer(-page_step()) end)
+  vmap("<C-b>", function() scroll_viewer(-page_step()) end)
+  vmap("<ScrollWheelDown>", function() scroll_viewer(3) end)
+  vmap("<ScrollWheelUp>", function() scroll_viewer(-3) end)
+
+  vmap("y", function()
     local text = table.concat(lines, "\n")
     pcall(vim.fn.setreg, '"', text)
     pcall(vim.fn.setreg, "+", text)
     pcall(function()
       require("charm.ui.notify").push("yanked", "okay")
     end)
-  end, { buffer = buf, nowait = true, silent = true })
+  end)
 
   return buf, win, close
 end

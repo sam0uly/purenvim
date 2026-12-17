@@ -1,1181 +1,516 @@
+local util = require("charm.core.util")
 local float = require("charm.ui.float")
 local state = require("charm.core.state")
-local util = require("charm.core.util")
 
 local M = {}
 
 local ns = vim.api.nvim_create_namespace("charm_context_menu")
-local augroup = vim.api.nvim_create_augroup("charm_context_menu", { clear = true })
+local menu = {
+  buf = nil,
+  win = nil,
+  items = {},
+  sel = 1,
+  width = 30,
+  target_win = nil,
+}
 
-local active = nil
-local closing = false
+local function req(name)
+  local ok, m = pcall(require, name)
+  return ok and m or nil
+end
 
-local function safe_require(name)
-  local ok, mod = pcall(require, name)
-  if ok then
-    return mod
+function M.close()
+  if menu.win and vim.api.nvim_win_is_valid(menu.win) then
+    pcall(vim.api.nvim_win_close, menu.win, true)
+  end
+  menu.win = nil
+  menu.buf = nil
+  menu.items = {}
+  menu.sel = 1
+end
+
+local function is_open()
+  return menu.win ~= nil and vim.api.nvim_win_is_valid(menu.win)
+end
+
+local function url_at_cursor()
+  local line = vim.api.nvim_get_current_line()
+  local col = vim.api.nvim_win_get_cursor(0)[2] + 1
+  local pos = 1
+  while true do
+    local s, e = line:find("https?://[%w%-%._~:/%?#%[%]@!$&'()*+,;=%%]+", pos)
+    if not s then
+      break
+    end
+    if col >= s and col <= e then
+      return line:sub(s, e)
+    end
+    pos = e + 1
   end
   return nil
 end
 
-local function notify_warn(msg)
-  local notify = safe_require("charm.ui.notify")
-  if notify and notify.warn then
-    notify.warn(msg)
-  else
-    vim.notify(msg, vim.log.levels.WARN)
-  end
-end
-
-local function badge_bool(val)
-  return val and "[ON]" or "[OFF]"
-end
-
-local function is_visual_mode(mode)
-  if not mode or mode == "" then
+local function has_git_hunk(buf, lnum)
+  local git = req("charm.tools.git")
+  if not git or not git.root or not git.root() then
     return false
   end
-  local ch = mode:sub(1, 1)
-  return ch == "v" or ch == "V" or ch == "\22"
-end
-
-local function capture_visual_selection(buf, mode)
-  local p1 = vim.fn.getpos("v")
-  local p2 = vim.fn.getpos(".")
-  if not p1 or not p2 or p1[2] == 0 or p2[2] == 0 then
-    return nil
-  end
-
-  local sline, scol = p1[2], p1[3]
-  local eline, ecol = p2[2], p2[3]
-  if sline > eline or (sline == eline and scol > ecol) then
-    sline, scol, eline, ecol = eline, ecol, sline, scol
-  end
-
-  local lines = vim.api.nvim_buf_get_lines(buf, sline - 1, eline, false)
-  local text = ""
-  if #lines > 0 then
-    if mode == "V" then
-      text = table.concat(lines, "\n")
-    elseif #lines == 1 then
-      text = lines[1]:sub(scol, ecol)
-    else
-      local copy = vim.deepcopy(lines)
-      copy[1] = copy[1]:sub(scol)
-      copy[#copy] = copy[#copy]:sub(1, ecol)
-      text = table.concat(copy, "\n")
+  local signs = vim.api.nvim_buf_get_extmarks(buf, -1, { lnum - 1, 0 }, { lnum - 1, -1 }, { details = true })
+  for _, s in ipairs(signs) do
+    local hl = s[4] and s[4].sign_hl_group
+    if hl == "CharmGitAdd" or hl == "CharmGitMod" or hl == "CharmGitDel" then
+      return true
     end
   end
-
-  return {
-    mode = mode,
-    start_pos = { 0, sline, scol, 0 },
-    end_pos = { 0, eline, ecol, 0 },
-    sline = sline,
-    scol = math.max(0, scol - 1),
-    eline = eline,
-    ecol = math.max(0, ecol - 1),
-    text = text,
-  }
+  return false
 end
 
-local function restore_visual_marks(sel)
-  if not sel then
-    return
-  end
-  pcall(vim.fn.setpos, "'<", sel.start_pos)
-  pcall(vim.fn.setpos, "'>", sel.end_pos)
-end
-
-local function feed_normal(keys, mode)
-  local tc = vim.api.nvim_replace_termcodes(keys, true, false, true)
-  vim.api.nvim_feedkeys(tc, mode or "m", false)
-end
-
-local function explorer_action(ctx, key)
-  return function()
-    if ctx.win and vim.api.nvim_win_is_valid(ctx.win) then
-      pcall(vim.api.nvim_set_current_win, ctx.win)
-      if ctx.lnum and ctx.lnum > 0 then
-        local lc = vim.api.nvim_buf_line_count(ctx.buf)
-        pcall(vim.api.nvim_win_set_cursor, ctx.win, { math.min(ctx.lnum, lc), 0 })
-      end
-      feed_normal(key, "m")
-    end
-  end
-end
-
-local function build_explorer_items(ctx)
-  local hidden = state.get("explorer.show_hidden") == true
-  return "Explorer", {
-    { kind = "section", label = "Open" },
-    { kind = "item", label = "Open", badge = "enter", run = explorer_action(ctx, "<CR>") },
-    { kind = "item", label = "Open Vertical Split", badge = "v", run = explorer_action(ctx, "v") },
-    { kind = "item", label = "Open Horizontal Split", badge = "s", run = explorer_action(ctx, "s") },
-    { kind = "section", label = "File Operations" },
-    { kind = "item", label = "New File / Folder", badge = "a", run = explorer_action(ctx, "a") },
-    { kind = "item", label = "Rename", badge = "r", run = explorer_action(ctx, "r") },
-    { kind = "item", label = "Delete", badge = "d", run = explorer_action(ctx, "d") },
-    { kind = "item", label = "Copy Path", badge = "c", run = explorer_action(ctx, "c") },
-    { kind = "section", label = "Tree" },
-    { kind = "item", label = "Toggle Hidden Files", badge = badge_bool(hidden), toggle = hidden, run = explorer_action(ctx, "H") },
-    { kind = "item", label = "Refresh Tree", badge = "R", run = explorer_action(ctx, "R") },
-  }
-end
-
-local function build_visual_items(ctx)
-  local sel = ctx.selection
-  return "Selection", {
-    { kind = "section", label = "Crush AI" },
-    {
-      kind = "item",
-      label = "Send Selection to Crush",
-      badge = "<leader>as",
-      run = function()
-        restore_visual_marks(sel)
-        local crush = safe_require("charm.tools.crush")
-        if crush and crush.send_selection then
-          crush.send_selection()
-        else
-          notify_warn("Crush module unavailable")
-        end
-      end,
-    },
-    { kind = "section", label = "Edit" },
-    {
-      kind = "item",
-      label = "Comment Selection",
-      badge = "gc",
-      run = function()
-        restore_visual_marks(sel)
-        feed_normal("gvgc", "m")
-      end,
-    },
-    {
-      kind = "item",
-      label = "Format Selection",
-      badge = "<leader>cf",
-      run = function()
-        restore_visual_marks(sel)
-        local clients = vim.lsp.get_clients({ bufnr = ctx.buf })
-        local has_range_fmt = false
-        for _, client in ipairs(clients) do
-          if client.supports_method and client:supports_method("textDocument/rangeFormatting") then
-            has_range_fmt = true
-            break
-          end
-        end
-        if has_range_fmt and sel then
-          vim.lsp.buf.format({
-            bufnr = ctx.buf,
-            async = true,
-            range = {
-              start = { sel.sline, sel.scol },
-              ["end"] = { sel.eline, sel.ecol },
-            },
-          })
-        else
-          local edit = safe_require("charm.core.edit")
-          if edit and edit.format then
-            edit.format(ctx.buf)
-          end
-        end
-      end,
-    },
-    {
-      kind = "item",
-      label = "Grep Selection",
-      badge = "<leader>sg",
-      run = function()
-        local picker = safe_require("charm.ui.picker")
-        if not picker or not picker.grep then
-          return
-        end
-        local query = ""
-        if sel and sel.text and sel.text ~= "" then
-          query = vim.trim((sel.text:gsub("[\r\n]+.*", "")))
-        end
-        picker.grep(query)
-      end,
-    },
-    { kind = "section", label = "Clipboard" },
-    {
-      kind = "item",
-      label = "Yank to Clipboard",
-      badge = '"+y',
-      run = function()
-        restore_visual_marks(sel)
-        feed_normal('gv"+y', "n")
-      end,
-    },
-    {
-      kind = "item",
-      label = "Cut",
-      badge = '"+d',
-      run = function()
-        restore_visual_marks(sel)
-        feed_normal('gv"+d', "n")
-      end,
-    },
-  }
-end
-
-local function build_dashboard_items()
-  return "Dashboard", {
-    { kind = "section", label = "Navigate" },
-    {
-      kind = "item",
-      label = "Find Files",
-      badge = "<leader>ff",
-      run = function()
-        local picker = safe_require("charm.ui.picker")
-        if picker and picker.files then
-          picker.files()
-        end
-      end,
-    },
-    {
-      kind = "item",
-      label = "Live Grep",
-      badge = "<leader>fg",
-      run = function()
-        local picker = safe_require("charm.ui.picker")
-        if picker and picker.grep then
-          picker.grep()
-        end
-      end,
-    },
-    {
-      kind = "item",
-      label = "Recent Files",
-      badge = "<leader>fr",
-      run = function()
-        local picker = safe_require("charm.ui.picker")
-        if picker and picker.recent then
-          picker.recent()
-        end
-      end,
-    },
-    {
-      kind = "item",
-      label = "Restore Session",
-      badge = "<leader>qs",
-      run = function()
-        local session = safe_require("charm.core.session")
-        if session and session.restore then
-          session.restore()
-        end
-      end,
-    },
-    {
-      kind = "item",
-      label = "Projects",
-      badge = "<leader>fp",
-      run = function()
-        local picker = safe_require("charm.ui.picker")
-        if picker and picker.projects then
-          picker.projects()
-        end
-      end,
-    },
-    { kind = "section", label = "Workspace" },
-    {
-      kind = "item",
-      label = "Toggle File Tree",
-      badge = "<leader>e",
-      run = function()
-        local explorer = safe_require("charm.ui.explorer")
-        if explorer and explorer.toggle then
-          explorer.toggle()
-        end
-      end,
-    },
-    {
-      kind = "item",
-      label = "Git",
-      badge = "<leader>gg",
-      run = function()
-        local forge = safe_require("charm.tools.forge")
-        if forge and forge.open then
-          forge.open()
-        end
-      end,
-    },
-    {
-      kind = "item",
-      label = "Toggle Theme",
-      badge = "<leader>ut",
-      run = function()
-        local theme = safe_require("charm.theme.theme")
-        if theme and theme.toggle then
-          theme.toggle()
-        end
-      end,
-    },
-  }
-end
-
-local function build_code_items(ctx)
+local function build_items(ctx)
+  local title = "Menu"
   local items = {}
-  local function add(entry)
-    items[#items + 1] = entry
+  local function add(label, run, hint)
+    items[#items + 1] = { label = label, run = run, hint = hint or "" }
   end
 
-  -- 1. LSP section (only when buffer has attached LSP clients)
-  local lsp_clients = vim.lsp.get_clients({ bufnr = ctx.buf })
-  if #lsp_clients > 0 then
-    add({ kind = "section", label = "LSP" })
-    add({
-      kind = "item",
-      label = "Go to Definition",
-      badge = "gd",
-      run = function()
-        vim.lsp.buf.definition()
-      end,
-    })
-    add({
-      kind = "item",
-      label = "References",
-      badge = "gr",
-      run = function()
-        local lsp = safe_require("charm.lang.lsp")
-        if lsp and lsp.references then
-          lsp.references()
-        else
-          vim.lsp.buf.references()
-        end
-      end,
-    })
-    add({
-      kind = "item",
-      label = "Hover Documentation",
-      badge = "K",
-      run = function()
-        vim.lsp.buf.hover()
-      end,
-    })
-    add({
-      kind = "item",
-      label = "Code Action",
-      badge = "<leader>ca",
-      run = function()
-        vim.lsp.buf.code_action()
-      end,
-    })
-    add({
-      kind = "item",
-      label = "Rename Symbol",
-      badge = "<leader>cr",
-      run = function()
-        vim.lsp.buf.rename()
-      end,
-    })
-    add({
-      kind = "item",
-      label = "Format Buffer",
-      badge = "<leader>cf",
-      run = function()
-        local edit = safe_require("charm.core.edit")
-        if edit and edit.format then
-          edit.format(ctx.buf)
-        else
-          vim.lsp.buf.format({ bufnr = ctx.buf, async = true })
-        end
-      end,
-    })
+  if ctx.area == "project_root" then
+    local exp = req("charm.ui.explorer")
+    local git = req("charm.tools.git")
+    local root = (exp and type(exp.root) == "function" and exp.root())
+      or (git and type(git.root) == "function" and git.root())
+      or vim.fn.getcwd()
+    local project_name = vim.fn.fnamemodify(root, ":t")
+    if project_name == "" then
+      project_name = root
+    end
+    title = project_name .. "/"
+    add("New File in Root", function()
+      if exp and exp.create_in then
+        exp.create_in(root, false)
+      end
+    end, "A")
+    add("New Folder in Root", function()
+      if exp and exp.create_in then
+        exp.create_in(root, true)
+      end
+    end)
+    add("Search in Project", function()
+      local p = req("charm.ui.picker")
+      if p and p.grep then
+        p.grep("", { cwd = root })
+      end
+    end, "/")
+    add("Find Files", function()
+      local p = req("charm.ui.picker")
+      if p and p.files then
+        p.files({ cwd = root })
+      end
+    end, "f")
+    add("Collapse All", function()
+      if exp and exp.collapse_all then
+        exp.collapse_all()
+      end
+    end)
+    add("Hidden Files", function()
+      if exp and exp.toggle_hidden then
+        exp.toggle_hidden()
+      else
+        state.toggle("explorer.show_hidden")
+      end
+    end, state.get("explorer.show_hidden") and "[ON]" or "[OFF]")
+    add("Refresh Tree", function()
+      if exp and exp.refresh then
+        exp.refresh()
+      end
+    end, "R")
+    return title, items
   end
 
-  -- 2. Debug section
-  local dap = safe_require("charm.lang.dap")
-  local has_bp = false
-  if dap and type(dap.has_breakpoint) == "function" then
-    local ok, res = pcall(dap.has_breakpoint, ctx.buf, ctx.lnum)
-    has_bp = ok and res == true
+  if ctx.area == "tabline" then
+    title = "Tab"
+    add("Close Buffer", function() local e = req("charm.core.edit"); if e then e.close() end end, "bd")
+    add("Close Others", function() local e = req("charm.core.edit"); if e then e.close_others() end end, "bo")
+    add("New File", function() local l = req("charm.core.layout"); if l then l.new_file() end end, "fn")
+    add("Split Vertical", function() local l = req("charm.core.layout"); if l then l.split_v() end end, "|")
+    add("Split Horizontal", function() local l = req("charm.core.layout"); if l then l.split_h() end end, "-")
+    add("Buffers", function() local p = req("charm.ui.picker"); if p then p.buffers() end end, "bb")
+    return title, items
   end
 
-  add({ kind = "section", label = "Debug" })
-  add({
-    kind = "item",
-    label = "Toggle Breakpoint",
-    badge = has_bp and "● [SET]" or "F9",
-    toggle = has_bp or nil,
-    run = function()
-      local mod = safe_require("charm.lang.dap")
-      if mod and mod.toggle_breakpoint then
-        mod.toggle_breakpoint()
-      else
-        notify_warn("Debug module (charm.dap) unavailable")
-      end
-    end,
-  })
-  add({
-    kind = "item",
-    label = "Conditional Breakpoint",
-    badge = "<leader>dB",
-    run = function()
-      local mod = safe_require("charm.lang.dap")
-      if mod and mod.conditional_breakpoint then
-        mod.conditional_breakpoint()
-      elseif mod and mod.set_conditional_breakpoint then
-        mod.set_conditional_breakpoint()
-      else
-        notify_warn("Debug module (charm.dap) unavailable")
-      end
-    end,
-  })
-  add({
-    kind = "item",
-    label = "Start / Continue Debug",
-    badge = "F5",
-    run = function()
-      local mod = safe_require("charm.lang.dap")
-      if mod and mod.continue then
-        mod.continue()
-      else
-        notify_warn("Debug module (charm.dap) unavailable")
-      end
-    end,
-  })
-  add({
-    kind = "item",
-    label = "Toggle Debug UI",
-    badge = "<leader>du",
-    run = function()
-      local mod = safe_require("charm.lang.dap")
-      if mod and mod.toggle_ui then
-        mod.toggle_ui()
-      elseif mod and mod.ui_toggle then
-        mod.ui_toggle()
-      else
-        notify_warn("Debug module (charm.dap) unavailable")
-      end
-    end,
-  })
-
-  -- 3. Git section (only when inside a git repo)
-  local git = safe_require("charm.tools.git")
-  if git and git.root and git.root() ~= nil then
-    add({ kind = "section", label = "Git" })
-    add({
-      kind = "item",
-      label = "Preview Hunk",
-      badge = "<leader>gp",
-      run = function()
-        git.preview_hunk()
-      end,
-    })
-    add({
-      kind = "item",
-      label = "Stage Hunk",
-      badge = "<leader>gs",
-      run = function()
-        git.stage_hunk()
-      end,
-    })
-    add({
-      kind = "item",
-      label = "Reset Hunk",
-      badge = "<leader>gr",
-      run = function()
-        git.reset_hunk()
-      end,
-    })
-    add({
-      kind = "item",
-      label = "Blame Line",
-      badge = "<leader>gb",
-      run = function()
-        git.blame_line()
-      end,
-    })
-    add({
-      kind = "item",
-      label = "Git",
-      badge = "<leader>gg",
-      run = function()
-        local forge = safe_require("charm.tools.forge")
-        if forge and forge.open then
-          forge.open()
-        end
-      end,
-    })
+  if ctx.area == "statusbar" then
+    title = "Bar"
+    add("Toggle Help", function() local h = req("charm.ui.help"); if h then h.open() end end, "?")
+    add("Themes", function() local t = req("charm.theme.theme"); if t then t.pick() end end, "uT")
+    add("Cmdline Style", function() local c = req("charm.ui.cmdline"); if c then c.cycle_style() end end, state.get("ui.cmdline_style") or "flat")
+    add("Notifications", function() local n = req("charm.ui.notify"); if n then n.view_history() end end, "sn")
+    add("Git", function() local f = req("charm.tools.forge"); if f then f.open() end end, "G")
+    add("Crush", function() local c = req("charm.tools.crush"); if c then c.toggle() end end, "k")
+    return title, items
   end
 
-  -- 4. Crush AI section
-  add({ kind = "section", label = "Crush AI" })
-  add({
-    kind = "item",
-    label = "Send File to Crush",
-    badge = "<leader>af",
-    run = function()
-      local crush = safe_require("charm.tools.crush")
-      if crush and crush.send_file then
-        crush.send_file()
-      end
-    end,
-  })
-  add({
-    kind = "item",
-    label = "Ask Crush Prompt",
-    badge = "<leader>ap",
-    run = function()
-      local crush = safe_require("charm.tools.crush")
-      if crush and crush.prompt then
-        crush.prompt()
-      end
-    end,
-  })
-  add({
-    kind = "item",
-    label = "Toggle Crush Panel",
-    badge = "<leader>aa",
-    run = function()
-      local crush = safe_require("charm.tools.crush")
-      if crush and crush.toggle then
-        crush.toggle()
-      end
-    end,
-  })
-
-  -- 5. Markdown section (only when filetype == "markdown")
-  if ctx.ft == "markdown" then
-    local glamour_on = state.get("ui.glamour") == true
-    add({ kind = "section", label = "Markdown" })
-    add({
-      kind = "item",
-      label = "Read in Glow",
-      badge = "<leader>mr",
-      run = function()
-        local glow = safe_require("charm.tools.glow")
-        if glow and glow.read then
-          glow.read(ctx.buf)
-        end
-      end,
-    })
-    add({
-      kind = "item",
-      label = "Toggle Inline Glamour",
-      badge = badge_bool(glamour_on),
-      toggle = glamour_on,
-      run = function()
-        local glow = safe_require("charm.tools.glow")
-        if glow and glow.toggle then
-          glow.toggle()
-        end
-      end,
-    })
-  end
-
-  -- 6. Stateful Toggles section
-  local fmt_on = state.get("edit.format_on_save") == true
-  local inlay_on = state.get("lsp.inlay_hints") == true
-  local blame_on = state.get("ui.blame") == true
-  local diag_on = state.get("lsp.diagnostics") ~= false
-  local wrap_on = state.get("ui.wrap") == true
-
-  add({ kind = "section", label = "Toggles" })
-  add({
-    kind = "item",
-    label = "Format on Save",
-    badge = badge_bool(fmt_on),
-    toggle = fmt_on,
-    run = function()
-      local edit = safe_require("charm.core.edit")
-      if edit and edit.toggle_format then
-        edit.toggle_format()
-      else
-        state.toggle("edit.format_on_save")
-      end
-    end,
-  })
-  add({
-    kind = "item",
-    label = "Inlay Hints",
-    badge = badge_bool(inlay_on),
-    toggle = inlay_on,
-    run = function()
-      local lsp = safe_require("charm.lang.lsp")
-      if lsp and lsp.toggle_inlay_hints then
-        lsp.toggle_inlay_hints()
-      else
-        state.toggle("lsp.inlay_hints")
-      end
-    end,
-  })
-  add({
-    kind = "item",
-    label = "Inline Blame",
-    badge = badge_bool(blame_on),
-    toggle = blame_on,
-    run = function()
-      local g = safe_require("charm.tools.git")
-      if g and g.toggle_blame then
-        g.toggle_blame()
-      else
-        state.toggle("ui.blame")
-      end
-    end,
-  })
-  add({
-    kind = "item",
-    label = "Diagnostics",
-    badge = badge_bool(diag_on),
-    toggle = diag_on,
-    run = function()
-      local lsp = safe_require("charm.lang.lsp")
-      if lsp and lsp.toggle_diagnostics then
-        lsp.toggle_diagnostics()
-      else
-        state.toggle("lsp.diagnostics")
-      end
-    end,
-  })
-  add({
-    kind = "item",
-    label = "Line Wrap",
-    badge = badge_bool(wrap_on),
-    toggle = wrap_on,
-    run = function()
-      local next_val = state.toggle("ui.wrap")
-      if ctx.win and vim.api.nvim_win_is_valid(ctx.win) then
-        vim.wo[ctx.win].wrap = next_val
-      end
-    end,
-  })
-
-  -- 7. Window / Buffer section
-  add({ kind = "section", label = "Window / Buffer" })
-  add({
-    kind = "item",
-    label = "Split Vertical",
-    badge = "<C-w>v",
-    run = function()
-      vim.cmd("vsplit")
-    end,
-  })
-  add({
-    kind = "item",
-    label = "Split Horizontal",
-    badge = "<C-w>s",
-    run = function()
-      vim.cmd("split")
-    end,
-  })
-  add({
-    kind = "item",
-    label = "Close Buffer",
-    badge = "<leader>bd",
-    run = function()
-      local edit = safe_require("charm.core.edit")
-      if edit and edit.close then
-        edit.close()
-      else
-        pcall(vim.cmd, "bdelete")
-      end
-    end,
-  })
-
-  return "Context", items
-end
-
-local function build_menu(ctx)
   if ctx.ft == "charm_explorer" then
-    return build_explorer_items(ctx)
-  end
-  if ctx.visual then
-    return build_visual_items(ctx)
-  end
-  if ctx.ft == "charm_dash" then
-    return build_dashboard_items()
-  end
-  return build_code_items(ctx)
-end
-
-local function compute_width(title, items)
-  local min_w = math.max(38, util.display_width(title) + 12)
-  local w = min_w
-  for _, item in ipairs(items) do
-    if item.kind == "section" then
-      w = math.max(w, util.display_width(item.label) + 8)
-    elseif item.kind == "item" then
-      local lw = util.display_width(item.label)
-      local bw = item.badge and util.display_width(item.badge) or 0
-      local row_w = 1 + lw + (bw > 0 and (3 + bw) or 0) + 1
-      w = math.max(w, row_w)
-    end
-  end
-  return math.min(w, math.max(30, vim.o.columns - 6))
-end
-
-local function format_row(label, badge, width)
-  local b = badge or ""
-  local bw = util.display_width(b)
-  local max_label = math.max(4, width - 2 - (bw > 0 and (bw + 2) or 0))
-  local lbl = util.truncate(label, max_label)
-  local lw = util.display_width(lbl)
-  local gap = math.max(1, width - 2 - lw - bw)
-  return " " .. lbl .. string.rep(" ", gap) .. b .. " ", lw, bw, gap
-end
-
-local function paint(st)
-  if not st or not st.buf or not vim.api.nvim_buf_is_valid(st.buf) then
-    return
-  end
-
-  vim.api.nvim_buf_clear_namespace(st.buf, ns, 0, -1)
-
-  -- Real line 0: Crush gradient title
-  vim.api.nvim_buf_set_extmark(st.buf, ns, 0, 0, {
-    virt_text = float.title(st.title, st.width),
-    virt_text_pos = "overlay",
-    priority = 120,
-  })
-
-  -- Rows (1-based buffer lines 2 .. #st.items + 1)
-  for idx, item in ipairs(st.items) do
-    local lnum0 = idx -- 0-based line index (line 0 is title, so item 1 is line 1)
-    if item.kind == "section" then
-      local prefix = " " .. item.label .. " "
-      local prefix_bytes = #prefix
-      local line_text = vim.api.nvim_buf_get_lines(st.buf, lnum0, lnum0 + 1, false)[1] or ""
-      vim.api.nvim_buf_set_extmark(st.buf, ns, lnum0, 0, {
-        end_col = math.min(prefix_bytes, #line_text),
-        hl_group = "CharmSection",
-        priority = 110,
-      })
-      if prefix_bytes < #line_text then
-        vim.api.nvim_buf_set_extmark(st.buf, ns, lnum0, prefix_bytes, {
-          end_col = #line_text,
-          hl_group = "CharmSep",
-          priority = 110,
-        })
-      end
-    elseif item.kind == "item" then
-      local line_text = vim.api.nvim_buf_get_lines(st.buf, lnum0, lnum0 + 1, false)[1] or ""
-      if idx == st.selected then
-        vim.api.nvim_buf_set_extmark(st.buf, ns, lnum0, 0, {
-          end_row = lnum0 + 1,
-          end_col = 0,
-          hl_group = "CharmSelect",
-          hl_eol = true,
-          priority = 130,
-        })
-      else
-        local b = item.badge or ""
-        local b_bytes = #b
-        local badge_start = b_bytes > 0 and (#line_text - b_bytes - 1) or #line_text
-        vim.api.nvim_buf_set_extmark(st.buf, ns, lnum0, 0, {
-          end_col = math.max(0, math.min(badge_start, #line_text)),
-          hl_group = "CharmFile",
-          priority = 110,
-        })
-        if b_bytes > 0 and badge_start >= 0 and badge_start < #line_text then
-          local badge_hl = "CharmDim"
-          if item.toggle == true then
-            badge_hl = "CharmOk"
-          elseif item.toggle == false then
-            badge_hl = "CharmDim"
-          end
-          vim.api.nvim_buf_set_extmark(st.buf, ns, lnum0, badge_start, {
-            end_col = math.min(badge_start + b_bytes, #line_text),
-            hl_group = badge_hl,
-            priority = 115,
-          })
-        end
-      end
-    end
-  end
-
-  -- Real last line: Crush bottom hints
-  local last_lnum0 = #st.items + 1
-  vim.api.nvim_buf_set_extmark(st.buf, ns, last_lnum0, 0, {
-    virt_text = float.hints({
-      { "enter", "run" },
-      { "esc", "close" },
-      { "click", "select" },
-    }, st.width),
-    virt_text_pos = "overlay",
-    priority = 120,
-  })
-end
-
-local function select_index(st, idx)
-  if not st or not idx or not st.items[idx] or st.items[idx].kind ~= "item" then
-    return
-  end
-  st.selected = idx
-  if st.win and vim.api.nvim_win_is_valid(st.win) then
-    pcall(vim.api.nvim_win_set_cursor, st.win, { idx + 1, 0 })
-  end
-  paint(st)
-end
-
-local function move_selection(st, delta)
-  if not st or #st.selectable == 0 then
-    return
-  end
-  local pos = 1
-  for i, idx in ipairs(st.selectable) do
-    if idx == st.selected then
-      pos = i
-      break
-    end
-  end
-  local next_pos = ((pos - 1 + delta) % #st.selectable) + 1
-  select_index(st, st.selectable[next_pos])
-end
-
-local function nearest_selectable(st, lnum1)
-  if not st or #st.selectable == 0 then
-    return nil
-  end
-  local target_idx = lnum1 - 1
-  if st.items[target_idx] and st.items[target_idx].kind == "item" then
-    return target_idx
-  end
-  local best = st.selectable[1]
-  local best_dist = math.abs(best - target_idx)
-  for _, idx in ipairs(st.selectable) do
-    local d = math.abs(idx - target_idx)
-    if d < best_dist then
-      best = idx
-      best_dist = d
-    end
-  end
-  return best
-end
-
-function M.close(opts)
-  opts = opts or {}
-  if closing or not active then
-    return
-  end
-  closing = true
-  local st = active
-  active = nil
-
-  pcall(vim.api.nvim_clear_autocmds, { group = augroup })
-  float.close(st.win)
-  if st.buf and vim.api.nvim_buf_is_valid(st.buf) then
-    pcall(vim.api.nvim_buf_delete, st.buf, { force = true })
-  end
-
-  if opts.restore_focus ~= false and st.ctx and st.ctx.win and vim.api.nvim_win_is_valid(st.ctx.win) then
-    pcall(vim.api.nvim_set_current_win, st.ctx.win)
-  end
-  closing = false
-end
-
-local function run_selected(st, idx)
-  if not st then
-    return
-  end
-  local target_idx = idx or st.selected
-  local item = target_idx and st.items[target_idx]
-  if not item or item.kind ~= "item" or type(item.run) ~= "function" then
-    return
-  end
-
-  local target_win = st.ctx and st.ctx.win
-  M.close({ restore_focus = true })
-
-  vim.schedule(function()
-    if target_win and vim.api.nvim_win_is_valid(target_win) then
-      pcall(vim.api.nvim_set_current_win, target_win)
-    end
-    local ok, err = pcall(item.run)
-    if not ok and err then
-      notify_warn("Menu action failed: " .. tostring(err))
-    end
-  end)
-end
-
-local function compute_anchor(width, height, mouse_pos)
-  local outer_w = width + 2
-  local outer_h = height + 2
-  local usable_h = math.max(4, vim.o.lines - vim.o.cmdheight - 1)
-  local max_row = math.max(0, usable_h - outer_h)
-  local max_col = math.max(0, vim.o.columns - outer_w)
-
-  if not mouse_pos then
-    local row, col = float.place(width, height)
-    return math.max(0, math.min(row, max_row)), math.max(0, math.min(col, max_col))
-  end
-
-  -- mouse_pos.screenrow / screencol are 1-based; nvim_open_win expects 0-based
-  local row = mouse_pos.screenrow
-  local col = math.max(0, mouse_pos.screencol - 1)
-
-  if row + outer_h > usable_h then
-    local flipped = mouse_pos.screenrow - outer_h - 1
-    if flipped >= 0 then
-      row = flipped
+    local exp = req("charm.ui.explorer")
+    local row = exp and exp.row_at and exp.row_at(ctx.line) or nil
+    if row and row.dir then
+      title = row.name .. "/"
+      add(row.open and "Collapse" or "Expand", function() vim.api.nvim_feedkeys("\r", "n", false) end, "cr")
+      add("New File Here", function() if exp and exp.create_in then exp.create_in(row.path, false) end end, "a")
+      add("New Folder Here", function() if exp and exp.create_in then exp.create_in(row.path, true) end end, "A")
+      add("Search Here", function() local p = req("charm.ui.picker"); if p then p.grep("", { cwd = row.path }) end end, "/")
+      add("Rename", function() vim.api.nvim_feedkeys("r", "n", false) end, "r")
+      add("Delete", function() vim.api.nvim_feedkeys("d", "n", false) end, "d")
+      add("Copy Path", function() vim.fn.setreg("+", row.path); require("charm.ui.notify").ok("copied path") end, "c")
+    elseif row then
+      title = row.name
+      add("Open", function() local l = req("charm.core.layout"); if l then l.open_file(row.path, "edit") end end, "cr")
+      add("Open Vsplit", function() local l = req("charm.core.layout"); if l then l.open_file(row.path, "vsplit") end end, "v")
+      add("Open Split", function() local l = req("charm.core.layout"); if l then l.open_file(row.path, "split") end end, "s")
+      add("Rename", function() vim.api.nvim_feedkeys("r", "n", false) end, "r")
+      add("Delete", function() vim.api.nvim_feedkeys("d", "n", false) end, "d")
+      add("Copy Path", function() vim.fn.setreg("+", row.path); require("charm.ui.notify").ok("copied path") end, "c")
     else
-      row = max_row
+      title = "Explorer"
+      add("New File", function() vim.api.nvim_feedkeys("a", "n", false) end, "a")
+      add("Collapse All", function() if exp and exp.collapse_all then exp.collapse_all() end end)
+      add("Hidden Files", function() vim.api.nvim_feedkeys("H", "n", false) end, state.get("explorer.show_hidden") and "ON" or "OFF")
+      add("Refresh", function() vim.api.nvim_feedkeys("R", "n", false) end, "R")
     end
+    return title, items
   end
 
-  row = math.max(0, math.min(row, max_row))
-  col = math.max(0, math.min(col, max_col))
-  return row, col
+  if ctx.visual then
+    title = "Selection"
+    add("Send to Crush", function() local c = req("charm.tools.crush"); if c then c.send_selection() end end, "av")
+    add("Comment", function() vim.cmd("normal! gvgc") end, "gc")
+    add("Grep Selection", function()
+      vim.cmd('normal! gv"zy')
+      local q = vim.fn.getreg("z")
+      local p = req("charm.ui.picker")
+      if p and q ~= "" then p.grep(q) end
+    end, "/")
+    add("Send to Terminal", function() local t = req("charm.tools.terminal"); if t then t.send_selection() end end, "tS")
+    add("Yank", function() vim.cmd('normal! gv"+y') end, "y")
+    add("Cut", function() vim.cmd('normal! gv"+d') end, "d")
+    return title, items
+  end
+
+  if ctx.bt == "terminal" or ctx.ft == "charm_crush" then
+    title = ctx.ft == "charm_crush" and "Crush" or "Terminal"
+    if ctx.ft == "charm_crush" then
+      add("Toggle Float", function() local c = req("charm.tools.crush"); if c then c.toggle_float() end end, "aF")
+      add("New Session", function() local c = req("charm.tools.crush"); if c then c.new_session() end end, "an")
+      add("Cancel Run", function() local c = req("charm.tools.crush"); if c then c.cancel() end end, "ax")
+      add("Hide", function() local c = req("charm.tools.crush"); if c then c.close() end end, "q")
+    else
+      add("New Terminal", function() local t = req("charm.tools.terminal"); if t then t.new() end end, "tn")
+      add("Switch Layout", function() local t = req("charm.tools.terminal"); if t then t.cycle_layout() end end, "tl")
+      add("Zoom", function() local t = req("charm.tools.terminal"); if t then t.zoom() end end, "tz")
+      add("Rename", function() local t = req("charm.tools.terminal"); if t then t.rename() end end, "tr")
+      add("Kill", function() local t = req("charm.tools.terminal"); if t then t.kill() end end, "tk")
+    end
+    return title, items
+  end
+
+  if ctx.ft == "charm_dash" then
+    title = "Welcome"
+    add("Find Files", function() local p = req("charm.ui.picker"); if p then p.files() end end, "f")
+    add("Live Grep", function() local p = req("charm.ui.picker"); if p then p.grep() end end, "/")
+    add("Recent Files", function() local p = req("charm.ui.picker"); if p then p.recent() end end, "r")
+    add("Restore Session", function() local s = req("charm.core.session"); if s then s.restore() end end, "s")
+    add("Projects", function() local p = req("charm.ui.picker"); if p then p.projects() end end, "p")
+    add("Themes", function() local t = req("charm.theme.theme"); if t then t.pick() end end, "uT")
+    return title, items
+  end
+
+  local buf = ctx.buf
+  local lnum = ctx.line
+  local has_lsp = #vim.lsp.get_clients({ bufnr = buf }) > 0
+  local diags = vim.diagnostic.get(buf, { lnum = lnum - 1 })
+  local url = url_at_cursor()
+  local word = vim.fn.expand("<cword>")
+  local on_symbol = word ~= "" and word:match("^[%a_][%w_]*$") ~= nil
+  local on_hunk = has_git_hunk(buf, lnum)
+  local dap = req("charm.lang.dap")
+  local has_bp = dap and dap.has_breakpoint and dap.has_breakpoint(buf, lnum)
+
+  if url then
+    title = "Link"
+    add("Open in Browser", function() local b = req("charm.tools.browser"); if b then b.open(url) end end)
+    add("Open External", function() pcall(vim.ui.open, url) end)
+    add("Copy URL", function() vim.fn.setreg("+", url); require("charm.ui.notify").ok("copied url") end)
+    return title, items
+  end
+
+  if #diags > 0 then
+    title = "Diagnostic"
+    add("Show Diagnostic", function() vim.diagnostic.open_float() end, "cd")
+    if has_lsp then
+      add("Code Action", function() vim.lsp.buf.code_action() end, "ca")
+    end
+    add("Fix with Crush", function() local c = req("charm.tools.crush"); if c then c.send_diagnostics() end end, "ad")
+    add("Next Diagnostic", function() vim.diagnostic.jump({ count = 1, float = true }) end, "]d")
+    return title, items
+  end
+
+  if on_hunk then
+    title = "Git Hunk"
+    add("Preview Hunk", function() local g = req("charm.tools.git"); if g then g.preview_hunk() end end, "gp")
+    add("Stage Hunk", function() local g = req("charm.tools.git"); if g then g.stage_hunk() end end, "gS")
+    add("Reset Hunk", function() local g = req("charm.tools.git"); if g then g.reset_hunk() end end, "gr")
+    add("Blame Line", function() local g = req("charm.tools.git"); if g then g.blame_line() end end, "gb")
+    add("Open Git", function() local f = req("charm.tools.forge"); if f then f.open() end end, "G")
+    return title, items
+  end
+
+  if on_symbol and has_lsp then
+    title = util.truncate(word, 22)
+    add("Definition", function() vim.lsp.buf.definition() end, "gd")
+    add("References", function() local l = req("charm.lang.lsp"); if l then l.references() end end, "gr")
+    add("Hover Docs", function() local l = req("charm.lang.lsp"); if l then l.hover() end end, "K")
+    add("Rename", function() vim.lsp.buf.rename() end, "cr")
+    add("Code Action", function() vim.lsp.buf.code_action() end, "ca")
+    add("Find & Replace", function() local r = req("charm.ui.replace"); if r then r.open_word() end end, "sW")
+    add(has_bp and "Remove Breakpoint" or "Toggle Breakpoint", function() if dap then dap.toggle_breakpoint() end end, "db")
+    return title, items
+  end
+
+  title = vim.fn.fnamemodify(vim.api.nvim_buf_get_name(buf), ":t")
+  if title == "" then
+    title = "Buffer"
+  end
+  add("Format", function() local e = req("charm.core.edit"); if e then e.format() end end, "cf")
+  add("Find & Replace", function() local r = req("charm.ui.replace"); if r then r.open_buffer() end end, "sb")
+  add(has_bp and "Remove Breakpoint" or "Toggle Breakpoint", function() if dap then dap.toggle_breakpoint() end end, "db")
+  add("Send File to Crush", function() local c = req("charm.tools.crush"); if c then c.send_file() end end, "af")
+  add("Run File", function() local r = req("charm.lang.runner"); if r then r.run_file() end end, "cx")
+  add("Split Vertical", function() local l = req("charm.core.layout"); if l then l.split_v() end end, "|")
+  add("Split Horizontal", function() local l = req("charm.core.layout"); if l then l.split_h() end end, "-")
+  return title, items
+end
+
+local function render()
+  if not is_open() or not menu.buf or not vim.api.nvim_buf_is_valid(menu.buf) then
+    return
+  end
+  local w = menu.width
+  local lines = { "", "" }
+  for _, it in ipairs(menu.items) do
+    local hint = it.hint or ""
+    local gap = math.max(1, w - util.display_width(it.label) - util.display_width(hint) - 2)
+    lines[#lines + 1] = " " .. it.label .. string.rep(" ", gap) .. hint .. " "
+  end
+
+  vim.bo[menu.buf].modifiable = true
+  vim.api.nvim_buf_set_lines(menu.buf, 0, -1, false, lines)
+  vim.bo[menu.buf].modifiable = false
+
+  vim.api.nvim_buf_clear_namespace(menu.buf, ns, 0, -1)
+  float.render_line_chunks(menu.buf, ns, 0, float.title(menu.title, w))
+
+  for i, it in ipairs(menu.items) do
+    local l0 = i + 1
+    local is_sel = i == menu.sel
+    local row_hl = is_sel and "CharmSelect" or "CharmFile"
+    local hint_hl = is_sel and "CharmSelectMuted" or "CharmFaint"
+    vim.api.nvim_buf_set_extmark(menu.buf, ns, l0, 0, {
+      line_hl_group = row_hl,
+      hl_eol = true,
+      priority = 40,
+    })
+    if it.hint ~= "" then
+      local s = lines[l0 + 1]
+      local h_end = #s - 1
+      local h_start = h_end - #it.hint
+      if h_start > 1 then
+        pcall(vim.api.nvim_buf_set_extmark, menu.buf, ns, l0, h_start, {
+          end_col = h_end,
+          hl_group = hint_hl,
+          priority = 60,
+        })
+      end
+    end
+  end
+end
+
+local function execute()
+  local it = menu.items[menu.sel]
+  local win = menu.target_win
+  M.close()
+  if win and vim.api.nvim_win_is_valid(win) then
+    pcall(vim.api.nvim_set_current_win, win)
+  end
+  if it and type(it.run) == "function" then
+    vim.schedule(function()
+      pcall(it.run)
+    end)
+  end
 end
 
 function M.open(opts)
   opts = opts or {}
-
-  local prev_menu_win = active and active.win or nil
-  local cur_mode = vim.api.nvim_get_mode().mode
-  local visual = is_visual_mode(cur_mode)
-
-  local mouse_pos = nil
-  local target_win = vim.api.nvim_get_current_win()
-  local target_buf = vim.api.nvim_get_current_buf()
-
-  if opts.mouse then
-    mouse_pos = vim.fn.getmousepos()
-    -- Ignore tabline clicks
-    if mouse_pos.screenrow == 1 and vim.o.showtabline > 0 then
-      return
-    end
-    -- Ignore invalid windows
-    if not mouse_pos.winid or mouse_pos.winid == 0 or not vim.api.nvim_win_is_valid(mouse_pos.winid) then
-      return
-    end
-    -- Clicking inside an already-open menu closes it
-    if prev_menu_win and mouse_pos.winid == prev_menu_win then
-      M.close()
-      return
-    end
-
-    if active then
-      M.close({ restore_focus = false })
-    end
-
-    if not visual then
-      target_win = mouse_pos.winid
-      target_buf = vim.api.nvim_win_get_buf(target_win)
-      pcall(vim.api.nvim_set_current_win, target_win)
-      if mouse_pos.line and mouse_pos.line > 0 then
-        local lc = math.max(1, vim.api.nvim_buf_line_count(target_buf))
-        local lnum = math.max(1, math.min(mouse_pos.line, lc))
-        local line_str = vim.api.nvim_buf_get_lines(target_buf, lnum - 1, lnum, false)[1] or ""
-        local col = math.max(0, math.min((mouse_pos.column or 1) - 1, math.max(0, #line_str)))
-        pcall(vim.api.nvim_win_set_cursor, target_win, { lnum, col })
-      end
-    else
-      target_win = vim.api.nvim_get_current_win()
-      target_buf = vim.api.nvim_get_current_buf()
-    end
-  else
-    if active then
-      M.close()
-    end
-  end
-
-  if not vim.api.nvim_win_is_valid(target_win) or not vim.api.nvim_buf_is_valid(target_buf) then
+  M.close()
+  if not util.has_ui() then
     return
   end
 
-  local selection = visual and capture_visual_selection(target_buf, cur_mode) or nil
-  if visual then
-    restore_visual_marks(selection)
-    -- Leave visual mode cleanly before entering menu float so marks & state are settled
-    pcall(vim.cmd, "normal! \27")
-  elseif cur_mode:sub(1, 1) == "i" then
-    pcall(vim.cmd, "stopinsert")
+  local mode = vim.fn.mode()
+  local visual = mode == "v" or mode == "V" or mode == "\22"
+  local mpos = opts.mouse and vim.fn.getmousepos() or nil
+  local area = opts.area or "win"
+  local target_win = vim.api.nvim_get_current_win()
+  local line = vim.api.nvim_win_get_cursor(target_win)[1]
+
+  if not opts.area and mpos and mpos.screenrow > 0 then
+    if mpos.screenrow == 1 and vim.o.showtabline > 0 then
+      local exp = req("charm.ui.explorer")
+      local exp_w = (exp and type(exp.win_width) == "function" and exp.win_width()) or 0
+      if exp_w > 0 and mpos.screencol and mpos.screencol <= exp_w then
+        area = "project_root"
+      else
+        area = "tabline"
+      end
+    elseif mpos.screenrow >= vim.o.lines then
+      area = "statusbar"
+    elseif mpos.winid and mpos.winid > 0 and vim.api.nvim_win_is_valid(mpos.winid) then
+      target_win = mpos.winid
+      if not visual then
+        if mode == "i" or mode == "t" then
+          vim.cmd("stopinsert")
+        end
+        pcall(vim.api.nvim_set_current_win, target_win)
+        local b = vim.api.nvim_win_get_buf(target_win)
+        local max_l = vim.api.nvim_buf_line_count(b)
+        line = math.max(1, math.min(mpos.line > 0 and mpos.line or 1, max_l))
+        local col = math.max(0, (mpos.column or 1) - 1)
+        pcall(vim.api.nvim_win_set_cursor, target_win, { line, col })
+      end
+    end
   end
 
-  local cursor = vim.api.nvim_win_get_cursor(target_win)
-  local ctx = {
+  local target_buf = vim.api.nvim_win_get_buf(target_win)
+  local title, items = build_items({
+    area = area,
     win = target_win,
     buf = target_buf,
-    ft = vim.bo[target_buf].filetype or "",
-    lnum = cursor[1],
-    col = cursor[2],
+    ft = vim.bo[target_buf].filetype,
+    bt = vim.bo[target_buf].buftype,
+    line = line,
     visual = visual,
-    selection = selection,
-  }
-
-  local title, items = build_menu(ctx)
-  local selectable = {}
-  for idx, item in ipairs(items) do
-    if item.kind == "item" then
-      selectable[#selectable + 1] = idx
-    end
-  end
-  if #selectable == 0 then
+  })
+  if #items == 0 then
     return
   end
 
-  local width = compute_width(title, items)
-  local lines = {}
-  -- Line 0: real title line (rendered via float.title overlay extmark)
-  lines[1] = string.rep(" ", width)
+  local max_w = math.max(22, util.display_width(title) + 10)
+  for _, it in ipairs(items) do
+    max_w = math.max(max_w, util.display_width(it.label) + util.display_width(it.hint or "") + 6)
+  end
+  local w = math.min(max_w, math.max(24, vim.o.columns - 6))
+  local h = #items + 2
 
-  for _, item in ipairs(items) do
-    if item.kind == "section" then
-      local prefix = " " .. item.label .. " "
-      local rule_len = math.max(2, width - util.display_width(prefix) - 1)
-      lines[#lines + 1] = prefix .. string.rep("─", rule_len) .. " "
-    else
-      local text = format_row(item.label, item.badge, width)
-      lines[#lines + 1] = text
+  local row, col
+  if mpos and mpos.screenrow > 0 then
+    row = mpos.screenrow
+    col = mpos.screencol
+    if row + h + 2 > vim.o.lines then
+      row = math.max(1, mpos.screenrow - h - 2)
     end
+    if col + w + 2 > vim.o.columns then
+      col = math.max(0, vim.o.columns - w - 2)
+    end
+  else
+    row, col = float.place(w, h)
   end
 
-  -- Bottom line: real hints line (rendered via float.hints overlay extmark)
-  lines[#lines + 1] = string.rep(" ", width)
-
-  local max_height = math.max(6, vim.o.lines - vim.o.cmdheight - 5)
-  local height = math.min(#lines, max_height)
-  local row, col = compute_anchor(width, height, mouse_pos)
-
   local buf, win = float.open({
-    lines = lines,
-    width = width,
-    height = height,
+    lines = { "" },
+    width = w,
+    height = h,
     row = row,
     col = col,
     chrome = false,
+    scrim = false,
     border = "rounded",
-    zindex = 90,
-    cursorline = false,
-    wrap = false,
+    enter = true,
     modifiable = false,
     filetype = "charm_menu",
+    zindex = 90,
   })
-
   if not buf or not win then
     return
   end
 
-  vim.wo[win].scrolloff = 2
-
-  local st = {
-    buf = buf,
-    win = win,
-    ctx = ctx,
-    title = title,
-    items = items,
-    selectable = selectable,
-    selected = selectable[1],
-    width = width,
-  }
-  active = st
-
-  select_index(st, st.selected)
+  menu.buf = buf
+  menu.win = win
+  menu.title = title
+  menu.items = items
+  menu.sel = 1
+  menu.width = w
+  menu.target_win = target_win
+  render()
 
   local kopts = { buffer = buf, nowait = true, silent = true }
   vim.keymap.set("n", "j", function()
-    move_selection(st, 1)
+    menu.sel = (menu.sel % #menu.items) + 1
+    render()
   end, kopts)
   vim.keymap.set("n", "<Down>", function()
-    move_selection(st, 1)
+    menu.sel = (menu.sel % #menu.items) + 1
+    render()
   end, kopts)
-  vim.keymap.set("n", "<C-n>", function()
-    move_selection(st, 1)
-  end, kopts)
-  vim.keymap.set("n", "<Tab>", function()
-    move_selection(st, 1)
-  end, kopts)
-
   vim.keymap.set("n", "k", function()
-    move_selection(st, -1)
+    menu.sel = ((menu.sel - 2) % #menu.items) + 1
+    render()
   end, kopts)
   vim.keymap.set("n", "<Up>", function()
-    move_selection(st, -1)
+    menu.sel = ((menu.sel - 2) % #menu.items) + 1
+    render()
   end, kopts)
-  vim.keymap.set("n", "<C-p>", function()
-    move_selection(st, -1)
-  end, kopts)
-  vim.keymap.set("n", "<S-Tab>", function()
-    move_selection(st, -1)
-  end, kopts)
+  vim.keymap.set("n", "<CR>", execute, kopts)
+  vim.keymap.set("n", "<Esc>", M.close, kopts)
+  vim.keymap.set("n", "q", M.close, kopts)
+  vim.keymap.set("n", "<C-c>", M.close, kopts)
 
-  vim.keymap.set("n", "<CR>", function()
-    run_selected(st)
-  end, kopts)
-  vim.keymap.set("n", "<Space>", function()
-    run_selected(st)
-  end, kopts)
-
-  vim.keymap.set("n", "<Esc>", function()
-    M.close()
-  end, kopts)
-  vim.keymap.set("n", "q", function()
-    M.close()
-  end, kopts)
-  vim.keymap.set("n", "<C-c>", function()
-    M.close()
+  vim.keymap.set("n", "<MouseMove>", function()
+    if not is_open() then
+      return
+    end
+    local p = vim.fn.getmousepos()
+    if p.winid == menu.win then
+      local idx = p.line - 2
+      if idx >= 1 and idx <= #menu.items and idx ~= menu.sel then
+        menu.sel = idx
+        render()
+      end
+    end
   end, kopts)
 
   vim.keymap.set("n", "<LeftMouse>", function()
-    local mp = vim.fn.getmousepos()
-    if not mp or mp.winid ~= st.win then
-      M.close({ restore_focus = false })
-      if mp and mp.winid and mp.winid ~= 0 and vim.api.nvim_win_is_valid(mp.winid) then
-        pcall(vim.api.nvim_set_current_win, mp.winid)
-        if mp.line and mp.line > 0 then
-          local mbuf = vim.api.nvim_win_get_buf(mp.winid)
-          local lc = math.max(1, vim.api.nvim_buf_line_count(mbuf))
-          local lnum = math.max(1, math.min(mp.line, lc))
-          local lstr = vim.api.nvim_buf_get_lines(mbuf, lnum - 1, lnum, false)[1] or ""
-          local mcol = math.max(0, math.min((mp.column or 1) - 1, math.max(0, #lstr)))
-          pcall(vim.api.nvim_win_set_cursor, mp.winid, { lnum, mcol })
-        end
-      end
+    if not is_open() then
       return
     end
-    local clicked_idx = (mp.line or 0) - 1
-    if st.items[clicked_idx] and st.items[clicked_idx].kind == "item" then
-      select_index(st, clicked_idx)
-      run_selected(st, clicked_idx)
-    end
-  end, kopts)
-
-  vim.keymap.set("n", "<RightMouse>", function()
-    local mp = vim.fn.getmousepos()
-    if not mp or mp.winid == st.win then
+    local p = vim.fn.getmousepos()
+    if p.winid ~= menu.win then
       M.close()
       return
     end
-    M.open({ mouse = true })
+    local idx = p.line - 2
+    if idx >= 1 and idx <= #menu.items then
+      menu.sel = idx
+      execute()
+    end
   end, kopts)
 
-  vim.api.nvim_create_autocmd("CursorMoved", {
-    group = augroup,
-    buffer = buf,
-    callback = function()
-      if closing or not active or active.buf ~= buf or not vim.api.nvim_win_is_valid(win) then
-        return
-      end
-      local lnum = vim.api.nvim_win_get_cursor(win)[1]
-      local idx = nearest_selectable(st, lnum)
-      if idx and idx ~= st.selected then
-        select_index(st, idx)
-      elseif idx and lnum ~= idx + 1 then
-        pcall(vim.api.nvim_win_set_cursor, win, { idx + 1, 0 })
-      end
-    end,
-  })
-
   vim.api.nvim_create_autocmd({ "BufLeave", "WinLeave" }, {
-    group = augroup,
     buffer = buf,
     once = true,
-    callback = function()
-      if not closing and active and active.buf == buf then
-        M.close({ restore_focus = false })
-      end
-    end,
+    callback = M.close,
   })
 end
 
 function M.setup()
-  local map_opts = { silent = true, desc = "Charm: Context Menu" }
-  vim.keymap.set({ "n", "v", "i" }, "<RightMouse>", function()
+  vim.keymap.set({ "n", "v", "i", "t" }, "<RightMouse>", function()
     M.open({ mouse = true })
-  end, map_opts)
+  end, { silent = true, desc = "context menu" })
 end
 
 return M

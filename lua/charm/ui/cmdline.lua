@@ -1,26 +1,47 @@
 local util = require("charm.core.util")
 local float = require("charm.ui.float")
-local state = require("charm.core.state")
 
 local M = {}
-
-local STYLES = { "flat", "modal", "picker" }
 
 local ui_ns = vim.api.nvim_create_namespace("charm_cmdline_ui")
 local pop_ns = vim.api.nvim_create_namespace("charm_cmdline_popup")
 local attached = false
 local all_cmds_cache = nil
 local user_cmds_set = nil
+local stepping = false
+local step_expected = nil
+
+local COMMON_COMMANDS = {
+  { text = "w", kind = "cmd" },
+  { text = "q", kind = "cmd" },
+  { text = "qa", kind = "cmd" },
+  { text = "wq", kind = "cmd" },
+  { text = "e", kind = "cmd" },
+  { text = "vsplit", kind = "cmd" },
+  { text = "split", kind = "cmd" },
+  { text = "checkhealth", kind = "cmd" },
+  { text = "CharmSettings", kind = "user" },
+  { text = "CharmTheme", kind = "user" },
+  { text = "CharmBrowse", kind = "user" },
+  { text = "CharmForge", kind = "user" },
+  { text = "CharmDebug", kind = "user" },
+  { text = "CharmExplorer", kind = "user" },
+  { text = "CharmHelp", kind = "user" },
+  { text = "CharmSession", kind = "user" },
+  { text = "CharmGlow", kind = "user" },
+}
 
 local cmd = {
   active = false,
+  dismissed = false,
   firstc = "",
   prompt = "",
   text = "",
   pos = 0,
   ghost = "",
   matches = {},
-  selected = 1,
+  selected = 0,
+  preview_text = nil, -- non-nil while stepping through modal without mutating Neovim's real cmdline!
 }
 
 local popup = {
@@ -49,34 +70,6 @@ local IGNORE_KINDS = {
   search_count = true,
   empty = true,
 }
-
-local function current_style()
-  local s = state.get("ui.cmdline_style")
-  if s == "flat" or s == "modal" or s == "picker" then
-    return s
-  end
-  return "flat"
-end
-
-function M.set_style(style)
-  if style ~= "flat" and style ~= "modal" and style ~= "picker" then
-    style = "flat"
-  end
-  state.set("ui.cmdline_style", style)
-  require("charm.ui.notify").info("cmdline style: " .. style)
-end
-
-function M.cycle_style()
-  local cur = current_style()
-  local next_i = 1
-  for i, s in ipairs(STYLES) do
-    if s == cur then
-      next_i = (i % #STYLES) + 1
-      break
-    end
-  end
-  M.set_style(STYLES[next_i])
-end
 
 local function close_popup()
   if popup.win and vim.api.nvim_win_is_valid(popup.win) then
@@ -121,14 +114,37 @@ local function ensure_command_cache()
   end
 end
 
+local function empty_suggestions()
+  local out = {}
+  local seen = {}
+  -- Recent command history first (LazyVim / Noice UX)
+  for i = 1, 10 do
+    local ok, h = pcall(vim.fn.histget, ":", -i)
+    if ok and type(h) == "string" then
+      local trimmed = vim.trim(h)
+      if trimmed ~= "" and not seen[trimmed] then
+        seen[trimmed] = true
+        out[#out + 1] = { text = trimmed, kind = "hist", pos = {} }
+      end
+    end
+  end
+  for _, c in ipairs(COMMON_COMMANDS) do
+    if not seen[c.text] then
+      seen[c.text] = true
+      out[#out + 1] = { text = c.text, kind = c.kind, pos = {} }
+    end
+  end
+  return out
+end
+
 local function compute_completions(text)
   if cmd.firstc ~= ":" then
-    return {}, "", 1
+    return {}, "", 0
   end
   local raw = tostring(text or "")
   local trimmed = vim.trim(raw)
   if trimmed == "" then
-    return {}, "", 1
+    return empty_suggestions(), "", 0
   end
 
   local has_space = raw:find("%s") ~= nil
@@ -175,18 +191,24 @@ local function compute_completions(text)
       return a.score > b.score
     end)
 
-    for i = 1, math.min(#scored, 24) do
+    for i = 1, math.min(#scored, 30) do
       matches[i] = scored[i]
     end
   else
     local ok, list = pcall(vim.fn.getcompletion, raw, "cmdline")
     if ok and type(list) == "table" then
       local seen = {}
+      local token = raw:match("([^%s]+)$") or ""
       for _, item in ipairs(list) do
         if type(item) == "string" and item ~= "" and not seen[item] then
           seen[item] = true
-          matches[#matches + 1] = { text = item, kind = "arg", pos = {} }
-          if #matches >= 24 then
+          local pos = {}
+          if token ~= "" then
+            local _, p = util.score(token, item)
+            pos = p or {}
+          end
+          matches[#matches + 1] = { text = item, kind = "arg", pos = pos }
+          if #matches >= 30 then
             break
           end
         end
@@ -196,76 +218,51 @@ local function compute_completions(text)
 
   local token = raw:match("([^%s]+)$") or ""
   local ghost = ""
-  local selected = 1
   if token ~= "" and #matches > 0 then
     local lower_tok = token:lower()
-    for i, m in ipairs(matches) do
+    for _, m in ipairs(matches) do
       if m.text:lower() == lower_tok then
-        selected = i
         ghost = ""
         break
       elseif m.text:lower():sub(1, #lower_tok) == lower_tok then
-        selected = i
         ghost = m.text:sub(#token + 1)
         break
       end
     end
   end
 
-  return matches, ghost, selected
+  return matches, ghost, 0
 end
 
 local function update_popup()
-  if not cmd.active or cmd.firstc ~= ":" or #cmd.matches == 0 or not util.has_ui() then
+  if not cmd.active or cmd.dismissed or cmd.firstc ~= ":" or #cmd.matches == 0 or not util.has_ui() then
     close_popup()
     return
   end
 
-  local style = current_style()
+  float.ensure_match_hl()
+
   local badge = mode_badge()
   local badge_w = util.display_width(badge) + 2
   local total = #cmd.matches
-  local max_rows = style == "picker" and 12 or 8
-  local visible = math.min(total, max_rows)
+  local visible = math.min(total, 8)
 
   local start_idx = 1
   if cmd.selected > visible then
     start_idx = cmd.selected - visible + 1
   end
 
-  local width, height, row, col, border, winhl
-  local has_header = style ~= "flat"
-  local has_footer = style ~= "flat"
-
-  if style == "flat" then
-    width = vim.o.columns
-    height = visible + 1 -- 1 header bar + visible rows, borderless flush above bottom statusbar
-    row = math.max(0, vim.o.lines - height - 1)
-    col = 0
-    border = "none"
-    winhl = "Normal:CharmBarValue,NormalFloat:CharmBarValue,EndOfBuffer:CharmBarValue"
-  elseif style == "modal" then
-    local max_w = 24
-    for i = start_idx, start_idx + visible - 1 do
-      local m = cmd.matches[i]
-      if m then
-        max_w = math.max(max_w, util.display_width(m.text) + 12)
-      end
+  local max_w = 28
+  for i = start_idx, start_idx + visible - 1 do
+    local m = cmd.matches[i]
+    if m then
+      max_w = math.max(max_w, util.display_width(m.text) + 12)
     end
-    width = math.min(math.max(36, max_w), math.max(26, vim.o.columns - badge_w - 4))
-    height = visible + 4 -- title + blank + rows + blank + footer
-    row = math.max(0, vim.o.lines - (height + 2) - 1)
-    col = math.min(badge_w, math.max(0, vim.o.columns - width - 2))
-    border = "rounded"
-    winhl = float.winhl()
-  else
-    -- "picker": centered Crush modal
-    width = math.min(68, math.max(36, vim.o.columns - 8))
-    height = visible + 4
-    row, col, width, height = float.place(width, height)
-    border = "rounded"
-    winhl = float.winhl()
   end
+  local width = math.min(math.max(40, max_w), math.max(28, vim.o.columns - badge_w - 4))
+  local height = visible + 4 -- title + blank + rows + blank + footer
+  local row = math.max(0, vim.o.lines - (height + 2) - 1)
+  local col = math.min(badge_w, math.max(0, vim.o.columns - width - 2))
 
   if not popup.buf or not vim.api.nvim_buf_is_valid(popup.buf) then
     popup.buf = vim.api.nvim_create_buf(false, true)
@@ -275,18 +272,7 @@ local function update_popup()
     vim.bo[popup.buf].filetype = "charm_float"
   end
 
-  local lines = {}
-  local list_start_row = 0
-
-  if style == "flat" then
-    lines[1] = ""
-    list_start_row = 1
-  else
-    lines[1] = ""
-    lines[2] = ""
-    list_start_row = 2
-  end
-
+  local lines = { "", "" }
   local show_scroll = total > visible
   local thumb_s, thumb_e = float.scrollbar_thumb(total, visible, start_idx)
   local inner_w = width - (show_scroll and 1 or 0)
@@ -306,10 +292,8 @@ local function update_popup()
     lines[#lines + 1] = row_text
   end
 
-  if has_footer then
-    lines[#lines + 1] = ""
-    lines[#lines + 1] = ""
-  end
+  lines[#lines + 1] = ""
+  lines[#lines + 1] = ""
 
   vim.bo[popup.buf].modifiable = true
   vim.api.nvim_buf_set_lines(popup.buf, 0, -1, false, lines)
@@ -322,7 +306,7 @@ local function update_popup()
     width = width,
     height = #lines,
     style = "minimal",
-    border = border,
+    border = "rounded",
     focusable = false,
     zindex = 85,
     noautocmd = true,
@@ -330,38 +314,28 @@ local function update_popup()
 
   if popup.win and vim.api.nvim_win_is_valid(popup.win) then
     pcall(vim.api.nvim_win_set_config, popup.win, win_cfg)
-    vim.wo[popup.win].winhighlight = winhl
   else
     local ok, win = pcall(vim.api.nvim_open_win, popup.buf, false, win_cfg)
     if not ok then
       return
     end
     popup.win = win
-    vim.wo[win].winhighlight = winhl
+    vim.wo[win].winhighlight = float.winhl()
     vim.wo[win].wrap = false
     vim.wo[win].cursorline = false
   end
 
   vim.api.nvim_buf_clear_namespace(popup.buf, pop_ns, 0, -1)
 
-  if has_header then
-    local info = string.format("%d/%d", cmd.selected, total)
-    float.render_line_chunks(popup.buf, pop_ns, 0, float.title("Commands", width, info))
-  else
-    local hdr = {
-      { " Commands ", "CharmPrimary" },
-      { string.format("(%d/%d)", cmd.selected, total), "CharmFaint" },
-      { "   tab next • s-tab prev • enter run", "CharmHintDesc" },
-    }
-    float.render_line_chunks(popup.buf, pop_ns, 0, hdr)
-  end
+  local info = cmd.selected > 0 and string.format("%d/%d", cmd.selected, total) or tostring(total)
+  float.render_line_chunks(popup.buf, pop_ns, 0, float.title("Commands", width, info))
 
   for i = 1, visible do
     local idx = start_idx + i - 1
     local m = cmd.matches[idx]
-    local l0 = list_start_row + i - 1
+    local l0 = 2 + i - 1
     local is_sel = idx == cmd.selected
-    local row_hl = is_sel and "CharmSelect" or (style == "flat" and "CharmBarValue" or "CharmFile")
+    local row_hl = is_sel and "CharmSelect" or "CharmFile"
     local tag_hl = is_sel and "CharmSelectMuted" or "CharmFaint"
     local match_hl = is_sel and "CharmPickerMatchSel" or "CharmPickerMatch"
 
@@ -371,7 +345,6 @@ local function update_popup()
       priority = 40,
     })
 
-    -- Underline matched characters in command name
     for _, p in ipairs(m.pos or {}) do
       if p >= 1 and p <= #m.text then
         pcall(vim.api.nvim_buf_set_extmark, popup.buf, pop_ns, l0, p, {
@@ -409,37 +382,60 @@ local function update_popup()
     end
   end
 
-  if has_footer then
-    float.render_line_chunks(popup.buf, pop_ns, #lines - 1, float.hints({
-      { "tab", "next" },
-      { "s-tab", "prev" },
-      { "enter", "run" },
-      { "esc", "close" },
-    }, width))
+  float.render_line_chunks(popup.buf, pop_ns, #lines - 1, float.hints({
+    { "tab", "next" },
+    { "s-tab", "prev" },
+    { "c-y", "accept" },
+    { "enter", "run" },
+  }, width))
+end
+
+local function build_replacement(chosen_text)
+  if cmd.text:find("%s") then
+    local prefix = cmd.text:match("^(.*%s)[^%s]*$") or ""
+    return prefix .. chosen_text
   end
+  return chosen_text
 end
 
 function M.step(delta)
   if not cmd.active or #cmd.matches == 0 then
     return ""
   end
-  cmd.selected = ((cmd.selected - 1 + delta) % #cmd.matches) + 1
+  cmd.dismissed = false
+  if cmd.selected == 0 then
+    cmd.selected = delta > 0 and 1 or #cmd.matches
+  else
+    cmd.selected = ((cmd.selected - 1 + delta) % #cmd.matches) + 1
+  end
   local chosen = cmd.matches[cmd.selected]
   if not chosen then
     return ""
   end
-  local replacement
-  if cmd.text:find("%s") then
-    local prefix = cmd.text:match("^(.*%s)[^%s]*$") or ""
-    replacement = prefix .. chosen.text
-  else
-    replacement = chosen.text
-  end
+  -- Visually preview in the command bar WITHOUT mutating Neovim's real cmdline buffer,
+  -- so typing any letter stays 100% reactive on what the user actually typed!
+  cmd.preview_text = build_replacement(chosen.text)
   cmd.ghost = ""
   vim.schedule(function()
     update_popup()
-    pcall(vim.cmd.redrawstatus)
+    pcall(vim.cmd, "redraw")
   end)
+  return ""
+end
+
+function M.accept(suffix)
+  if not cmd.active or #cmd.matches == 0 then
+    return ""
+  end
+  local idx = cmd.selected > 0 and cmd.selected or 1
+  local chosen = cmd.matches[idx]
+  if not chosen then
+    return ""
+  end
+  local replacement = build_replacement(chosen.text) .. (suffix or "")
+  cmd.preview_text = nil
+  cmd.selected = 0
+  cmd.ghost = ""
   return vim.api.nvim_replace_termcodes("<C-u>", true, false, true) .. replacement
 end
 
@@ -460,8 +456,8 @@ function M.render_statusline(cols)
   local prefix_text = cmd.firstc ~= "" and (" " .. cmd.firstc) or (" " .. cmd.prompt)
   local prefix_hl = cmd.firstc == ":" and "CharmPrompt" or "CharmSecondary"
 
-  local text = cmd.text or ""
-  local pos = math.max(0, math.min(cmd.pos or #text, #text))
+  local text = cmd.preview_text or cmd.text or ""
+  local pos = cmd.preview_text and #text or math.max(0, math.min(cmd.pos or #text, #text))
   local before = text:sub(1, pos)
   local cur_ch = text:sub(pos + 1, pos + 1)
   local after = cur_ch ~= "" and text:sub(pos + 2) or ""
@@ -573,6 +569,10 @@ local function on_ui_event(event, ...)
     local text = flatten_chunks(content)
     local text_changed = (not cmd.active) or (text ~= cmd.text) or ((firstc or "") ~= cmd.firstc)
     cmd.active = true
+    if text_changed then
+      cmd.dismissed = false
+      cmd.preview_text = nil
+    end
     cmd.firstc = firstc or ""
     cmd.prompt = prompt or ""
     cmd.text = text
@@ -585,26 +585,28 @@ local function on_ui_event(event, ...)
         cmd.matches, cmd.ghost, cmd.selected = compute_completions(cmd.text)
       end
       update_popup()
-      pcall(vim.cmd.redrawstatus)
+      pcall(vim.cmd, "redraw")
     end)
   elseif event == "cmdline_pos" then
     local pos = ...
     cmd.pos = pos or cmd.pos
     vim.schedule(function()
       if cmd.active then
-        pcall(vim.cmd.redrawstatus)
+        pcall(vim.cmd, "redraw")
       end
     end)
   elseif event == "cmdline_hide" then
     cmd.active = false
+    cmd.dismissed = false
+    cmd.preview_text = nil
     cmd.text = ""
     cmd.ghost = ""
     cmd.matches = {}
-    cmd.selected = 1
+    cmd.selected = 0
     all_cmds_cache = nil
     vim.schedule(function()
       close_popup()
-      pcall(vim.cmd.redrawstatus)
+      pcall(vim.cmd, "redraw")
     end)
   elseif event == "msg_show" then
     local kind, content = ...
@@ -686,10 +688,57 @@ function M.setup()
     return "<C-p>"
   end, { expr = true, silent = true })
 
+  vim.keymap.set("c", "<C-y>", function()
+    if cmd.active and cmd.firstc == ":" and #cmd.matches > 0 then
+      return M.accept("")
+    end
+    return "<C-y>"
+  end, { expr = true, silent = true })
+
+  vim.keymap.set("c", "<Space>", function()
+    if cmd.active and cmd.firstc == ":" and cmd.preview_text then
+      return M.accept(" ")
+    end
+    return " "
+  end, { expr = true, silent = true })
+
+  vim.keymap.set("c", "<CR>", function()
+    if cmd.active and cmd.firstc == ":" and cmd.preview_text then
+      local run_text = cmd.preview_text
+      cmd.preview_text = nil
+      cmd.selected = 0
+      return vim.api.nvim_replace_termcodes("<C-u>", true, false, true)
+        .. run_text
+        .. vim.api.nvim_replace_termcodes("<CR>", true, false, true)
+    end
+    return "<CR>"
+  end, { expr = true, silent = true })
+
+  vim.keymap.set("c", "<C-e>", function()
+    if cmd.active and (cmd.preview_text or (popup.win and vim.api.nvim_win_is_valid(popup.win))) then
+      cmd.preview_text = nil
+      cmd.selected = 0
+      cmd.dismissed = true
+      close_popup()
+      pcall(vim.cmd, "redraw")
+      return ""
+    end
+    return "<C-e>"
+  end, { expr = true, silent = true })
+
   local group = vim.api.nvim_create_augroup("charm_cmdline", { clear = true })
   vim.api.nvim_create_autocmd("UIEnter", {
     group = group,
     callback = M.attach,
+  })
+  vim.api.nvim_create_autocmd("VimResized", {
+    group = group,
+    callback = function()
+      if cmd.active then
+        update_popup()
+        pcall(vim.cmd, "redraw")
+      end
+    end,
   })
   vim.api.nvim_create_autocmd("VimLeavePre", {
     group = group,

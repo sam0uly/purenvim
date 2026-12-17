@@ -26,6 +26,99 @@ local ROOT_DIRECT_KEYS = {
   { key = "?", desc = "help drawer" },
 }
 
+local PREFIX_ORDER = { "z", "g", "[", "]", "<C-w>" }
+
+local PREFIX_MENUS = {
+  z = {
+    title = "Fold & View (z)",
+    raw = "z",
+    entries = {
+      { key = "a", desc = "toggle fold" },
+      { key = "o", desc = "open fold" },
+      { key = "c", desc = "close fold" },
+      { key = "O", desc = "open fold recursively" },
+      { key = "C", desc = "close fold recursively" },
+      { key = "R", desc = "open all folds" },
+      { key = "M", desc = "close all folds" },
+      { key = "z", desc = "center cursor line" },
+      { key = "t", desc = "cursor to top" },
+      { key = "b", desc = "cursor to bottom" },
+      { key = "h", desc = "scroll left" },
+      { key = "l", desc = "scroll right" },
+      { key = "=", desc = "spelling suggestions" },
+      { key = "g", desc = "add word to spellfile" },
+    },
+  },
+  g = {
+    title = "Goto & Actions (g)",
+    raw = "g",
+    entries = {
+      { key = "d", desc = "go to definition" },
+      { key = "D", desc = "go to declaration" },
+      { key = "t", desc = "type definition" },
+      { key = "i", desc = "implementation" },
+      { key = "r", desc = "references" },
+      { key = "K", desc = "signature help" },
+      { key = "g", desc = "top of file" },
+      { key = "e", desc = "end of prev word" },
+      { key = "c", desc = "comment (gcc line)" },
+      { key = "x", desc = "open link under cursor" },
+      { key = "f", desc = "goto file under cursor" },
+      { key = "?", desc = "toggle help drawer" },
+      { key = "v", desc = "reselect last visual" },
+    },
+  },
+  ["["] = {
+    title = "Previous ([)",
+    raw = "[",
+    entries = {
+      { key = "b", desc = "prev buffer" },
+      { key = "d", desc = "prev diagnostic" },
+      { key = "c", desc = "prev git hunk" },
+      { key = "t", desc = "prev terminal" },
+      { key = "q", desc = "prev quickfix" },
+      { key = "l", desc = "prev loclist" },
+      { key = "[", desc = "prev section" },
+    },
+  },
+  ["]"] = {
+    title = "Next (])",
+    raw = "]",
+    entries = {
+      { key = "b", desc = "next buffer" },
+      { key = "d", desc = "next diagnostic" },
+      { key = "c", desc = "next git hunk" },
+      { key = "t", desc = "next terminal" },
+      { key = "q", desc = "next quickfix" },
+      { key = "l", desc = "next loclist" },
+      { key = "]", desc = "next section" },
+    },
+  },
+  ["<C-w>"] = {
+    title = "Windows (c-w)",
+    raw = vim.api.nvim_replace_termcodes("<C-w>", true, false, true),
+    entries = {
+      { key = "h", desc = "window left" },
+      { key = "j", desc = "window down" },
+      { key = "k", desc = "window up" },
+      { key = "l", desc = "window right" },
+      { key = "H", desc = "move left" },
+      { key = "J", desc = "move down" },
+      { key = "K", desc = "move up" },
+      { key = "L", desc = "move right" },
+      { key = "s", desc = "split horizontal" },
+      { key = "v", desc = "split vertical" },
+      { key = "q", desc = "close window" },
+      { key = "o", desc = "close other windows" },
+      { key = "=", desc = "equalize splits" },
+      { key = "r", desc = "rotate windows" },
+      { key = "T", desc = "break to tab" },
+      { key = "w", desc = "next window" },
+      { key = "p", desc = "previous window" },
+    },
+  },
+}
+
 local function format_badge(val)
   if type(val) == "boolean" then
     return val and "[ON]" or "[OFF]", val and "CharmSuccess" or "CharmFaint"
@@ -108,12 +201,13 @@ local function add_hl(hls, row, c0, c1, group)
   end
 end
 
-local function render_content(prefix)
-  local is_root = prefix == ""
-  local title = is_root and "Leader" or (groups_map[prefix] or ("+" .. prefix))
-  local entries = collect_entries(prefix)
+local function render_modal(title, entries, opts)
+  opts = opts or {}
+  local is_root = opts.is_root ~= false
+  local key_col_w = opts.key_col_w or (is_root and 7 or 3)
+
   if #entries == 0 then
-    entries[1] = { key = "-", desc = "no bindings", is_group = false }
+    entries = { { key = "-", desc = "no bindings", is_group = false } }
   end
 
   local max_cols = math.min(98, math.max(38, vim.o.columns - 6))
@@ -132,7 +226,6 @@ local function render_content(prefix)
   local col_w = math.max(22, math.floor((inner_w - pad_x * 2 - gap * (num_cols - 1)) / num_cols))
   inner_w = pad_x * 2 + col_w * num_cols + gap * (num_cols - 1)
 
-  local key_col_w = is_root and 7 or 3
   local rows_count = math.max(1, math.ceil(#entries / num_cols))
 
   local lines = {}
@@ -247,6 +340,13 @@ local function render_content(prefix)
   return lines, hls, inner_w, #lines
 end
 
+local function render_content(prefix)
+  local is_root = prefix == ""
+  local title = is_root and "Leader" or (groups_map[prefix] or ("+" .. prefix))
+  local entries = collect_entries(prefix)
+  return render_modal(title, entries, { is_root = is_root })
+end
+
 function M.close()
   if wk_win and vim.api.nvim_win_is_valid(wk_win) then
     pcall(vim.api.nvim_win_close, wk_win, true)
@@ -258,13 +358,7 @@ function M.close()
   wk_buf = nil
 end
 
-function M.show(prefix)
-  if not util.has_ui() then
-    return
-  end
-  prefix = prefix or ""
-
-  local lines, hls, width, height = render_content(prefix)
+local function open_float(lines, hls, width, height)
   local max_h = math.max(4, vim.o.lines - 5)
   height = math.min(height, max_h)
 
@@ -320,6 +414,30 @@ function M.show(prefix)
   end
 
   pcall(vim.cmd.redraw)
+end
+
+function M.show(prefix)
+  if not util.has_ui() then
+    return
+  end
+  prefix = prefix or ""
+  local lines, hls, width, height = render_content(prefix)
+  open_float(lines, hls, width, height)
+end
+
+function M.show_prefix(prefix_key)
+  if not util.has_ui() then
+    return
+  end
+  local spec = PREFIX_MENUS[prefix_key]
+  if not spec then
+    return
+  end
+  local lines, hls, width, height = render_modal(spec.title, spec.entries, {
+    is_root = true,
+    key_col_w = 3,
+  })
+  open_float(lines, hls, width, height)
 end
 
 local function has_children(prefix)
@@ -401,6 +519,104 @@ function M.trigger(initial_prefix)
   end
 end
 
+local function invoke_mapping(lhs, count_str, suffix)
+  local map = vim.fn.maparg(lhs, "n", false, true)
+  if not map or next(map) == nil then
+    return false
+  end
+
+  if type(map.callback) == "function" then
+    if map.expr == 1 then
+      local ok, res = pcall(map.callback)
+      if ok and type(res) == "string" and res ~= "" then
+        if map.replace_keycodes == 1 then
+          res = vim.api.nvim_replace_termcodes(res, true, false, true)
+        end
+        vim.api.nvim_feedkeys(count_str .. res .. (suffix or ""), "n", false)
+      end
+    else
+      map.callback()
+      if suffix and suffix ~= "" then
+        vim.api.nvim_feedkeys(suffix, "n", false)
+      end
+    end
+    return true
+  end
+
+  if type(map.rhs) == "string" and map.rhs ~= "" then
+    local rhs = map.rhs
+    if map.expr == 1 then
+      local ok, res = pcall(vim.fn.eval, rhs)
+      if ok and type(res) == "string" then
+        rhs = res
+      end
+    end
+    local keys = vim.api.nvim_replace_termcodes(rhs, true, false, true)
+    vim.api.nvim_feedkeys(count_str .. keys .. (suffix or ""), "n", false)
+    return true
+  end
+
+  return false
+end
+
+function M.trigger_prefix(prefix_key)
+  local spec = PREFIX_MENUS[prefix_key]
+  if not spec then
+    return
+  end
+
+  -- Capture count before getcharstr() so 5gg, 2]d, 3<C-w>w work identically to native Vim
+  local count = vim.v.count
+  local count_str = count > 0 and tostring(count) or ""
+
+  local shown = false
+  local ch
+  while true do
+    local next_ch, timed_out = read_next_key(shown)
+    if timed_out then
+      M.show_prefix(prefix_key)
+      shown = true
+    else
+      ch = next_ch
+      break
+    end
+  end
+
+  M.close()
+
+  if not ch or ch == "\27" or ch == "\3" then
+    return
+  end
+
+  -- Special case for gc (gcc line comment or gc<motion>) without recursing on g
+  if prefix_key == "g" and ch == "c" then
+    local ok, ch2 = pcall(vim.fn.getcharstr)
+    if not ok or not ch2 or ch2 == "" or ch2 == "\27" or ch2 == "\3" then
+      return
+    end
+    if ch2 == "c" then
+      if invoke_mapping("gcc", count_str) then
+        return
+      end
+      vim.api.nvim_feedkeys(count_str .. "gcc", "n", false)
+      return
+    end
+    if invoke_mapping("gc", count_str, ch2) then
+      return
+    end
+    vim.api.nvim_feedkeys(count_str .. "gc" .. ch2, "n", false)
+    return
+  end
+
+  local lhs = prefix_key .. ch
+  if invoke_mapping(lhs, count_str) then
+    return
+  end
+
+  -- Native noremap execution (zero recursion)
+  vim.api.nvim_feedkeys(count_str .. spec.raw .. ch, "n", false)
+end
+
 function M.setup(groups, registry, opts)
   groups_map = groups or {}
   registry_list = registry or {}
@@ -423,6 +639,15 @@ function M.setup(groups, registry, opts)
   vim.keymap.set("n", "<leader>", function()
     M.trigger("")
   end, { nowait = true, silent = true, desc = "leader menu" })
+
+  -- Map standard Vim multi-key prefixes with nowait so fast chords have 0ms delay and
+  -- pausing >180ms opens the Crush modal (buffer-local maps take precedence automatically)
+  for _, prefix_key in ipairs(PREFIX_ORDER) do
+    local spec = PREFIX_MENUS[prefix_key]
+    vim.keymap.set("n", prefix_key, function()
+      M.trigger_prefix(prefix_key)
+    end, { nowait = true, silent = true, desc = spec.title })
+  end
 end
 
 return M

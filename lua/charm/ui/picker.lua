@@ -1,4 +1,5 @@
 local float = require("charm.ui.float")
+local kitty = require("charm.theme.kitty")
 local layout = require("charm.core.layout")
 local modal = require("charm.ui.modal")
 local util = require("charm.core.util")
@@ -317,21 +318,15 @@ function Picker:render_preview_viewport()
   vim.api.nvim_buf_set_lines(self.preview_buf, 0, -1, false, buf_lines)
   vim.bo[self.preview_buf].modifiable = false
 
-  pcall(vim.treesitter.stop, self.preview_buf)
   local ft = data.ft
-  if ft and ft ~= "" then
-    local lang = vim.treesitter.language.get_lang(ft) or ft
-    local ok = pcall(vim.treesitter.start, self.preview_buf, lang)
-    if not ok then
-      pcall(function()
-        vim.bo[self.preview_buf].syntax = ft
-      end)
-    end
-  else
-    pcall(function()
-      vim.bo[self.preview_buf].syntax = ""
-    end)
-  end
+  pcall(function()
+    require("charm.lang.crayon").highlight_preview(self.preview_buf, {
+      ft = ft,
+      name = data.title,
+      row_offset = 2,
+      end_row = ph - 2,
+    })
+  end)
 
   vim.api.nvim_buf_clear_namespace(self.preview_buf, preview_ns, 0, -1)
 
@@ -590,6 +585,18 @@ function Picker:render()
     float.render_line_chunks(self.frame_buf, ns, 4, { { " " .. msg, "CharmFaint" } }, { priority = 90 })
   else
     local show_marks = self.marked_count > 0
+    local function schedule_render()
+      if self._kitty_repaint or self.closed then
+        return
+      end
+      self._kitty_repaint = true
+      vim.schedule(function()
+        self._kitty_repaint = false
+        if not self.closed and self.frame_win and vim.api.nvim_win_is_valid(self.frame_win) then
+          self:render()
+        end
+      end)
+    end
     for v = 1, visible_rows do
       local i = scroll_offset + v - 1
       local item = self.filtered[i]
@@ -616,9 +623,14 @@ function Picker:render()
         if icon_path and icon_path ~= "" and item.no_icon ~= true then
           local ic = icon_for(icon_path)
           if ic then
-            local ic_hl = selected and (ic.group_sel or "CharmSelect") or ic.group
-            prefixes[#prefixes + 1] = { ic.glyph .. " ", ic_hl }
-            pad = pad - util.display_width(ic.glyph .. " ")
+            local kic = ic.svg and kitty.get(ic.svg, schedule_render) or nil
+            local icon_text = kic and kic.text or ic.glyph
+            local icon_hl = kic and (selected and kic.hl_sel or kic.hl)
+              or (selected and (ic.group_sel or "CharmSelect") or ic.group)
+            local icon_w = kic and kic.width or util.display_width(ic.glyph)
+            prefixes[#prefixes + 1] = { icon_text, icon_hl }
+            prefixes[#prefixes + 1] = { " ", edge_hl }
+            pad = pad - (icon_w + 1)
           end
         end
 
@@ -641,10 +653,10 @@ function Picker:render()
           float.render_line_chunks(self.frame_buf, ns, row0, row, {
             line_hl_group = "CharmSelect",
             hl_eol = true,
-            priority = 90,
+            priority = 200,
           })
         else
-          float.render_line_chunks(self.frame_buf, ns, row0, row, { priority = 90 })
+          float.render_line_chunks(self.frame_buf, ns, row0, row, { priority = 200 })
         end
       end
     end
@@ -662,6 +674,13 @@ function Picker:render()
   pcall(vim.api.nvim_win_set_cursor, self.frame_win, { 1, 0 })
   self:render_input()
   self:update_preview()
+  if type(self.on_move) == "function" then
+    local item = self:chosen()
+    if item ~= self._last_moved_item then
+      self._last_moved_item = item
+      pcall(self.on_move, item)
+    end
+  end
 end
 
 function Picker:move(delta)
@@ -811,6 +830,24 @@ local function bind(self)
   map({ "i", "n" }, "<C-x>", accept("split"))
   map({ "i", "n" }, "<C-t>", accept("tab"))
 
+  local function get_visible_rows()
+    if self.frame_win and vim.api.nvim_win_is_valid(self.frame_win) then
+      return math.max(1, vim.api.nvim_win_get_height(self.frame_win) - 6)
+    end
+    return 10
+  end
+
+  local function move_clamped(delta)
+    if #self.filtered == 0 then
+      return
+    end
+    local target = math.max(1, math.min(#self.filtered, self.cursor + delta))
+    if target ~= self.cursor then
+      self.cursor = target
+      self:render()
+    end
+  end
+
   map({ "i", "n" }, "<Down>", function() self:move(1) end)
   map({ "i", "n" }, "<C-n>", function() self:move(1) end)
   map("n", "j", function() self:move(1) end)
@@ -818,6 +855,63 @@ local function bind(self)
   map({ "i", "n" }, "<Up>", function() self:move(-1) end)
   map({ "i", "n" }, "<C-p>", function() self:move(-1) end)
   map("n", "k", function() self:move(-1) end)
+
+  map({ "i", "n" }, "<PageDown>", function()
+    move_clamped(math.max(1, get_visible_rows() - 1))
+  end)
+  map({ "i", "n" }, "<PageUp>", function()
+    move_clamped(-math.max(1, get_visible_rows() - 1))
+  end)
+
+  map({ "i", "n" }, "<MouseMove>", function()
+    local pos = vim.fn.getmousepos()
+    if pos.winid == self.frame_win then
+      local visible_rows = get_visible_rows()
+      if pos.line >= 5 and pos.line <= 4 + visible_rows then
+        local idx = (self.scroll_offset or 1) + (pos.line - 5)
+        if idx >= 1 and idx <= #self.filtered and idx ~= self.cursor then
+          self.cursor = idx
+          self:render()
+        end
+      end
+    end
+  end)
+
+  map({ "i", "n" }, "<LeftMouse>", function()
+    local pos = vim.fn.getmousepos()
+    if pos.winid == self.frame_win then
+      local visible_rows = get_visible_rows()
+      if pos.line >= 5 and pos.line <= 4 + visible_rows then
+        local idx = (self.scroll_offset or 1) + (pos.line - 5)
+        if idx >= 1 and idx <= #self.filtered then
+          self.cursor = idx
+          accept("edit")()
+        end
+      end
+    elseif pos.winid == self.win then
+      -- keep focus in input
+    elseif pos.winid ~= self.preview_win then
+      self:close(nil)
+    end
+  end)
+
+  map({ "i", "n" }, "<ScrollWheelDown>", function()
+    local pos = vim.fn.getmousepos()
+    if self.preview_win and pos.winid == self.preview_win then
+      self:scroll_preview(4)
+    else
+      move_clamped(3)
+    end
+  end)
+
+  map({ "i", "n" }, "<ScrollWheelUp>", function()
+    local pos = vim.fn.getmousepos()
+    if self.preview_win and pos.winid == self.preview_win then
+      self:scroll_preview(-4)
+    else
+      move_clamped(-3)
+    end
+  end)
 
   map({ "i", "n" }, "<Tab>", function()
     if self.multi then
@@ -1105,7 +1199,9 @@ function M.open(opts)
     end,
     on_close = opts.on_close,
     on_select = opts.on_select,
+    on_move = opts.on_move,
     on_query = opts.on_query,
+    _last_moved_item = nil,
     _track_resume = opts._track_resume == true,
     _layout_opts = { width = opts.width, height = opts.height },
     _preview_seq = 0,

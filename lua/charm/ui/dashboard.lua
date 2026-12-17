@@ -1,3 +1,4 @@
+local kitty = require("charm.theme.kitty")
 local util = require("charm.core.util")
 
 local M = {}
@@ -16,6 +17,7 @@ local cursor = 1
 local bufnr
 local row_of = {}
 local painting = false
+local kitty_repaint = false
 
 local function safe_call(mod, fn, ...)
   local args = { ... }
@@ -75,6 +77,7 @@ local function actions()
     { section = "go", label = "git", key = "G", run = safe_call("charm.tools.forge", "open") },
     { section = "go", label = "glow stash", key = "M", run = safe_call("charm.tools.glow", "stash") },
     { section = "go", label = "crush panel", key = "c", run = safe_call("charm.tools.crush", "toggle") },
+    { section = "go", label = "settings", key = "S", run = safe_call("charm.ui.settings", "open") },
     { section = "go", label = "help", key = "?", run = safe_call("charm.ui.help", "open") },
   }
   local shown = 0
@@ -124,7 +127,7 @@ local function join(parts)
     local piece = part[1]
     text[#text + 1] = piece
     if part[2] and #piece > 0 then
-      spans[#spans + 1] = { at, #piece, part[2] }
+      spans[#spans + 1] = { at, #piece, part[2], part[3] }
     end
     at = at + #piece
   end
@@ -138,7 +141,7 @@ local function shift(text, spans, n)
   local pad = string.rep(" ", n)
   local moved = {}
   for _, span in ipairs(spans) do
-    moved[#moved + 1] = { span[1] + n, span[2], span[3] }
+    moved[#moved + 1] = { span[1] + n, span[2], span[3], span[4] }
   end
   return pad .. text, moved
 end
@@ -296,23 +299,37 @@ local function paint()
 
   -- Glow-style Recent Files section
   if have_recent then
+    local function schedule_paint()
+      if kitty_repaint then
+        return
+      end
+      kitty_repaint = true
+      vim.schedule(function()
+        kitty_repaint = false
+        paint()
+      end)
+    end
     add("")
     add("recent files", { { 1, 12, "CharmSection" } }, nil, "left")
     for i, item in ipairs(items) do
       if item.section == "recent" then
         local ic = require("charm.theme.icons").for_path(item.path or item.label)
+        local kic = ic and ic.svg and kitty.get(ic.svg, schedule_paint) or nil
+        local icon_text = kic and kic.text or ic.glyph
+        local icon_hl = kic and kic.hl or ic.group
+        local icon_w = kic and kic.width or util.display_width(ic.glyph)
         local selected = i == cursor
         local key = item.key or ""
         local cell = util.pad(key, key_w)
         local ago = item.time and item.time > 0 and util.relative_time(item.time) or ""
         local ago_w = ago ~= "" and (util.display_width(ago) + 2) or 0
-        local max_label = math.max(12, list_w - key_w - util.display_width(ic.glyph) - 2 - ago_w)
+        local max_label = math.max(12, list_w - key_w - icon_w - 2 - ago_w)
         local label = util.truncate(item.label, max_label)
-        local gap = math.max(2, list_w - key_w - util.display_width(ic.glyph) - 2 - util.display_width(label) - util.display_width(ago))
+        local gap = math.max(2, list_w - key_w - icon_w - 2 - util.display_width(label) - util.display_width(ago))
         local parts = {
           { key, selected and "CharmPrimary" or "CharmFaint" },
           { cell:sub(#key + 1), nil },
-          { ic.glyph, ic.group },
+          { icon_text, icon_hl, kic and 200 or nil },
           { "  ", nil },
           { label, selected and "Normal" or "CharmMuted" },
         }
@@ -396,10 +413,14 @@ local function paint()
       local start = span[1] - 1
       local stop = start + span[2]
       if start >= 0 and start < #line and stop > start then
-        pcall(vim.api.nvim_buf_set_extmark, bufnr, ns, row - 1, start, {
+        local ext = {
           end_col = math.min(#line, stop),
           hl_group = span[3],
-        })
+        }
+        if span[4] then
+          ext.priority = span[4]
+        end
+        pcall(vim.api.nvim_buf_set_extmark, bufnr, ns, row - 1, start, ext)
       end
     end
   end
@@ -511,6 +532,39 @@ function M.open()
   vim.keymap.set("n", "<Tab>", function() move(1) end, opts)
   vim.keymap.set("n", "<S-Tab>", function() move(-1) end, opts)
   vim.keymap.set("n", "<CR>", activate, opts)
+  vim.keymap.set("n", "<MouseMove>", function()
+    if painting or not bufnr or not vim.api.nvim_buf_is_valid(bufnr) then
+      return
+    end
+    local pos = vim.fn.getmousepos()
+    if not pos or not pos.winid or pos.winid == 0 or not vim.api.nvim_win_is_valid(pos.winid) then
+      return
+    end
+    if vim.api.nvim_win_get_buf(pos.winid) ~= bufnr then
+      return
+    end
+    local idx = pos.line and row_of[pos.line]
+    if idx and idx ~= cursor then
+      cursor = idx
+      paint()
+    end
+  end, opts)
+  vim.keymap.set("n", "<LeftMouse>", function()
+    local pos = vim.fn.getmousepos()
+    if not pos or not pos.winid or pos.winid == 0 or not vim.api.nvim_win_is_valid(pos.winid) then
+      return
+    end
+    if vim.api.nvim_win_get_buf(pos.winid) ~= bufnr then
+      pcall(vim.api.nvim_set_current_win, pos.winid)
+      return
+    end
+    local idx = pos.line and row_of[pos.line]
+    if idx then
+      cursor = idx
+      paint()
+      activate()
+    end
+  end, opts)
   vim.keymap.set("n", "q", function()
     local layout = require("charm.core.layout")
     local other_editors = 0

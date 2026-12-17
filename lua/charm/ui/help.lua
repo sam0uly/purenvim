@@ -225,6 +225,10 @@ function M.open()
   vim.keymap.set("n", "q", M.close, opts)
   vim.keymap.set("n", "<Esc>", M.close, opts)
   vim.keymap.set("n", "?", M.close, opts)
+  vim.keymap.set("n", "<PageDown>", "<C-f>", opts)
+  vim.keymap.set("n", "<PageUp>", "<C-b>", opts)
+  vim.keymap.set("n", "<ScrollWheelDown>", "3<C-e>", opts)
+  vim.keymap.set("n", "<ScrollWheelUp>", "3<C-y>", opts)
 
   local group = vim.api.nvim_create_augroup("charm_help_drawer", { clear = true })
   vim.api.nvim_create_autocmd({ "WinClosed", "BufWipeout" }, {
