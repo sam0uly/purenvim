@@ -3,7 +3,8 @@
 Pure-Lua Neovim configuration inspired by Charmbracelet's Crush, Soft-Forge, and Glow TUIs. Zero plugin managers, zero external plugins, zero `vim.pack`.
 
 ```sh
-git clone https://github.com/sam0uly/purenvim ~/.config/nvim
+git clone https://github.com/sam0uly/purenvim ~/.config/nvim-charm
+NVIM_APPNAME=nvim-charm nvim
 ```
 
 Leader is `<Space>`. Open the stateful Crush command palette with `<Space><Space>` or `<C-p>`.
