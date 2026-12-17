@@ -268,6 +268,7 @@ let curUrl = "about:blank";
 let curTitle = "";
 let screencastActive = false;
 let frameToggle = false;
+let frameWriting = false;
 let mouseButtonsMask = 0;
 let cleanedUp = false;
 
@@ -401,8 +402,8 @@ async function startScreencast() {
 }
 
 async function setViewport(w, h, restartStream = false) {
-  const nextW = Math.max(200, Math.min(3840, Math.round(Number(w) || 1280)));
-  const nextH = Math.max(150, Math.min(2160, Math.round(Number(h) || 800)));
+  const nextW = Math.max(200, Math.min(1440, Math.round(Number(w) || 1280)));
+  const nextH = Math.max(150, Math.min(900, Math.round(Number(h) || 800)));
   const changed = nextW !== viewportWidth || nextH !== viewportHeight;
   viewportWidth = nextW;
   viewportHeight = nextH;
@@ -414,6 +415,40 @@ async function setViewport(w, h, restartStream = false) {
   });
   if (restartStream && changed) {
     await startScreencast();
+  }
+}
+
+async function checkInputFocus() {
+  if (!cdp || cleanedUp) return;
+  try {
+    const res = await cdp.send(
+      "Runtime.evaluate",
+      {
+        expression: `(() => {
+          const el = document.activeElement;
+          if (!el) return false;
+          if (el.isContentEditable) return true;
+          const tag = (el.tagName || "").toUpperCase();
+          if (tag === "TEXTAREA") return !el.disabled && !el.readOnly;
+          if (tag === "INPUT") {
+            const t = (el.type || "text").toLowerCase();
+            const nonText = new Set([
+              "button", "submit", "reset", "checkbox", "radio",
+              "file", "image", "range", "color", "hidden"
+            ]);
+            return !nonText.has(t) && !el.disabled && !el.readOnly;
+          }
+          return false;
+        })()`,
+        returnByValue: true,
+      },
+      1500
+    );
+    if (res?.result?.value === true) {
+      emit({ event: "focus_input" });
+    }
+  } catch {
+    // ignore evaluation errors during navigation
   }
 }
 
@@ -524,6 +559,9 @@ async function handleCommand(msg) {
           buttons: mouseButtonsMask,
           clickCount: Number(msg.clickCount) || 1,
         });
+        if (button === "left") {
+          await checkInputFocus();
+        }
         if (id !== undefined) emit({ id, ok: true });
         break;
       }
@@ -556,6 +594,9 @@ async function handleCommand(msg) {
           buttons: mouseButtonsMask,
           clickCount,
         });
+        if (button === "left") {
+          await checkInputFocus();
+        }
         if (id !== undefined) emit({ id, ok: true });
         break;
       }
@@ -572,6 +613,34 @@ async function handleCommand(msg) {
           deltaX,
           deltaY,
         });
+        try {
+          await cdp.send(
+            "Runtime.evaluate",
+            {
+              expression: `(() => {
+                const x = ${x}, y = ${y}, dx = ${deltaX}, dy = ${deltaY};
+                let el = document.elementFromPoint(x, y);
+                let innerScrollable = false;
+                while (el && el !== document.body && el !== document.documentElement) {
+                  const st = window.getComputedStyle(el);
+                  const canY = dy !== 0 && (st.overflowY === "auto" || st.overflowY === "scroll") && el.scrollHeight > el.clientHeight + 1;
+                  const canX = dx !== 0 && (st.overflowX === "auto" || st.overflowX === "scroll") && el.scrollWidth > el.clientWidth + 1;
+                  if (canY || canX) {
+                    innerScrollable = true;
+                    break;
+                  }
+                  el = el.parentElement;
+                }
+                if (!innerScrollable) {
+                  window.scrollBy(dx, dy);
+                }
+              })()`,
+            },
+            1500
+          );
+        } catch {
+          // ignore transient evaluate errors during navigation
+        }
         if (id !== undefined) emit({ id, ok: true });
         break;
       }
@@ -824,25 +893,41 @@ async function boot() {
   });
 
   // Real-time live screencast stream (double-buffered frame_a.png / frame_b.png)
+  // Drops stale frames if a frame write is already in progress so no backlog queues up.
   cdp.on("Page.screencastFrame", (params) => {
     if (cleanedUp || !cdp) return;
     if (params?.sessionId !== undefined) {
       cdp.send("Page.screencastFrameAck", { sessionId: params.sessionId }).catch(() => {});
     }
-    if (!params?.data) return;
-    try {
-      const pngPath = writeFrameAtomic(params.data);
-      emit({
-        event: "frame",
-        png: pngPath,
-        url: curUrl,
-        title: curTitle,
-        width: viewportWidth,
-        height: viewportHeight,
+    if (!params?.data || frameWriting) return;
+    frameWriting = true;
+    const data = params.data;
+    const dir = tmpProfile || os.tmpdir();
+    frameToggle = !frameToggle;
+    const targetPath = path.join(dir, frameToggle ? "frame_a.png" : "frame_b.png");
+    const tmpOut = `${targetPath}.tmp.${process.pid}`;
+    const buf = Buffer.from(data, "base64");
+    fs.promises
+      .writeFile(tmpOut, buf)
+      .then(() => fs.promises.rename(tmpOut, targetPath))
+      .then(() => {
+        if (!cleanedUp) {
+          emit({
+            event: "frame",
+            png: targetPath,
+            url: curUrl,
+            title: curTitle,
+            width: viewportWidth,
+            height: viewportHeight,
+          });
+        }
+      })
+      .catch(() => {
+        // ignore transient write errors during shutdown
+      })
+      .finally(() => {
+        frameWriting = false;
       });
-    } catch {
-      // ignore transient write errors during shutdown
-    }
   });
 
   await startScreencast();

@@ -8,10 +8,14 @@ local ns = vim.api.nvim_create_namespace("charm_browser")
 local ns_chrome = vim.api.nvim_create_namespace("charm_browser_chrome")
 local augroup = vim.api.nvim_create_augroup("charm_browser", { clear = true })
 
-local DEFAULT_URL = "https://charm.sh"
 local CELL_PX_W = 9
 local CELL_PX_H = 18
+local MAX_VIEWPORT_W = 1440
+local MAX_VIEWPORT_H = 900
 local HOVER_THROTTLE_MS = 50
+local SCROLL_COALESCE_MS = 25
+local WHEEL_STEP_PX = 260
+local KEY_SCROLL_STEP_PX = 180
 
 -- Kitty Unicode Placeholder diacritics (0-based index -> UTF-8 char) used as
 -- fallback when charm.theme.kitty does not expose grid_lines().
@@ -173,6 +177,25 @@ local function notify(msg, level)
   end
 end
 
+local function driver_dir_path()
+  local cfg = vim.fn.stdpath("config")
+  local candidate = cfg .. "/tools/browser-cdp"
+  if vim.fn.filereadable(candidate .. "/driver.mjs") == 1 then
+    return candidate
+  end
+  local src = debug.getinfo(1, "S").source:sub(2)
+  local root = vim.fn.fnamemodify(src, ":h:h:h:h")
+  return root .. "/tools/browser-cdp"
+end
+
+local function driver_script_path()
+  return driver_dir_path() .. "/driver.mjs"
+end
+
+local function home_url()
+  return "file://" .. driver_dir_path() .. "/home.html"
+end
+
 local function url_encode(str)
   return (tostring(str):gsub("([^%w%-_%.~])", function(c)
     return string.format("%%%02X", string.byte(c))
@@ -182,7 +205,7 @@ end
 local function normalize_url(raw)
   local s = vim.trim(tostring(raw or ""))
   if s == "" then
-    return DEFAULT_URL
+    return home_url()
   end
   if s:match("^https?://") or s:match("^file://") or s:match("^about:") or s:match("^data:") then
     return s
@@ -198,17 +221,6 @@ local function normalize_url(raw)
   return "https://duckduckgo.com/?q=" .. url_encode(s)
 end
 
-local function driver_script_path()
-  local cfg = vim.fn.stdpath("config")
-  local candidate = cfg .. "/tools/browser-cdp/driver.mjs"
-  if vim.fn.filereadable(candidate) == 1 then
-    return candidate
-  end
-  local src = debug.getinfo(1, "S").source:sub(2)
-  local root = vim.fn.fnamemodify(src, ":h:h:h:h")
-  return root .. "/tools/browser-cdp/driver.mjs"
-end
-
 -- Browser session state
 local state = {
   buf = nil,
@@ -221,7 +233,7 @@ local state = {
   loading = false,
   typing = false,
   dark = true,
-  url = DEFAULT_URL,
+  url = nil,
   title = "",
   vw = 1280,
   vh = 800,
@@ -242,9 +254,16 @@ local state = {
   pending = {},
   stdout_buf = "",
   resize_timer = nil,
+  scroll_timer = nil,
+  scroll_acc_x = 0,
+  scroll_acc_y = 0,
+  scroll_last_px = nil,
+  scroll_last_py = nil,
   last_hover_ms = 0,
   prev_mousemove = nil,
 }
+
+local start_typing
 
 local function valid_buf()
   return state.buf ~= nil and vim.api.nvim_buf_is_valid(state.buf)
@@ -270,14 +289,15 @@ local function compute_viewport()
   local win_h = valid_win() and vim.api.nvim_win_get_height(state.win) or math.max(20, vim.o.lines - 3)
   local cols = math.max(20, win_w)
   local rows = math.max(6, win_h - 3)
-  local vw = math.max(320, math.min(2560, cols * CELL_PX_W))
-  local vh = math.max(240, math.min(1600, rows * CELL_PX_H))
+  local vw = math.max(320, math.min(MAX_VIEWPORT_W, cols * CELL_PX_W))
+  local vh = math.max(240, math.min(MAX_VIEWPORT_H, rows * CELL_PX_H))
   return cols, rows, vw, vh
 end
 
 local HINTS_NORMAL = {
   { "i", "type" },
-  { "o/g", "url" },
+  { "o/g//", "url/search" },
+  { "h", "home" },
   { "l", "links" },
   { "H/L", "back/fwd" },
   { "j/k", "scroll" },
@@ -315,15 +335,17 @@ local function render_chrome(status_msg)
   local title_chunks = float.title("Browser", win_w, right_url)
   float.render_line_chunks(state.buf, ns_chrome, 0, title_chunks, { priority = 120 })
 
-  -- Line 1: Page title + viewport dimensions + dark/light + live indicator
+  -- Line 1: Home button + Page title + viewport dimensions + dark/light + live indicator
   local page_title = state.title ~= "" and state.title or (state.loading and "Loading…" or "New Tab")
   local mode_badge = state.typing and "TYPING (Esc to exit)" or "LIVE"
   local meta = string.format("%s · %d×%d · %s", mode_badge, state.vw, state.vh, state.dark and "dark" or "light")
-  local max_title = math.max(10, win_w - util.display_width(meta) - 6)
+  local max_title = math.max(10, win_w - util.display_width(meta) - 16)
   if util.display_width(page_title) > max_title then
     page_title = util.truncate(page_title, max_title)
   end
   local sub_chunks = {
+    { " ", "Normal" },
+    { "[⌂ Home]", "CharmKey" },
     { " ", "Normal" },
     { page_title, "CharmFile" },
     { " · ", "CharmFaint" },
@@ -534,6 +556,17 @@ local function handle_driver_line(line)
     return
   end
 
+  if msg.event == "focus_input" then
+    if not state.typing and valid_buf() and state.job then
+      vim.schedule(function()
+        if not state.typing and valid_buf() and state.job then
+          start_typing()
+        end
+      end)
+    end
+    return
+  end
+
   if msg.event == "ready" then
     state.ready = true
     return
@@ -588,6 +621,15 @@ local function stop_driver()
     pcall(state.resize_timer.close, state.resize_timer)
     state.resize_timer = nil
   end
+  if state.scroll_timer then
+    pcall(state.scroll_timer.stop, state.scroll_timer)
+    pcall(state.scroll_timer.close, state.scroll_timer)
+    state.scroll_timer = nil
+  end
+  state.scroll_acc_x = 0
+  state.scroll_acc_y = 0
+  state.scroll_last_px = nil
+  state.scroll_last_py = nil
   if state.job and state.job > 0 then
     pcall(vim.fn.chansend, state.job, '{"id":0,"cmd":"quit"}\n')
     local jid = state.job
@@ -687,11 +729,17 @@ local function navigate(raw_url)
   end, true)
 end
 
+local function go_home()
+  navigate(home_url())
+end
+
 local function prompt_url()
+  local cur = state.url or ""
+  local default_val = (cur == home_url()) and "" or cur
   require("charm.ui.input").ask({
     title = "URL or Search",
-    default = state.url,
-    placeholder = "https://charm.sh or search query...",
+    default = default_val,
+    placeholder = "Search DuckDuckGo or enter URL (e.g. github.com)...",
   }, function(val)
     if val and vim.trim(val) ~= "" then
       navigate(val)
@@ -732,9 +780,10 @@ local function open_links_picker()
   end, false)
 end
 
--- Convert current Neovim mouse position to viewport pixel (px, py)
-local function mouse_to_viewport()
-  local pos = vim.fn.getmousepos()
+-- Convert Neovim mouse position (visual wincol/winrow, NOT byte column) to viewport pixel (px, py).
+-- Viewport starts at winrow = 3 (after line 0 address bar & line 1 title bar) and ends at winrow = 2 + grid_rows.
+local function mouse_to_px(pos)
+  pos = pos or vim.fn.getmousepos()
   if not pos or pos.winid ~= state.win then
     return nil, nil, pos
   end
@@ -743,13 +792,11 @@ local function mouse_to_viewport()
   if state.grid_rows <= 0 or state.grid_cols <= 0 then
     return nil, nil, pos
   end
-  local grid_row = winrow - 3 -- 0-based (row 1 = address bar, row 2 = title, row 3 = first viewport row)
-  local grid_col = wincol - 1 -- 0-based display column
-  if grid_row < 0 or grid_row >= state.grid_rows or grid_col < 0 or grid_col >= state.grid_cols then
+  if winrow < 3 or winrow > 2 + state.grid_rows or wincol < 1 or wincol > state.grid_cols then
     return nil, nil, pos
   end
-  local px = math.floor(((grid_col + 0.5) / state.grid_cols) * state.vw)
-  local py = math.floor(((grid_row + 0.5) / state.grid_rows) * state.vh)
+  local px = math.floor(((wincol - 1) / math.max(1, state.grid_cols)) * state.vw)
+  local py = math.floor(((winrow - 3) / math.max(1, state.grid_rows)) * state.vh)
   return px, py, pos
 end
 
@@ -758,7 +805,7 @@ local function handle_mouse_move()
   if now - state.last_hover_ms < HOVER_THROTTLE_MS then
     return
   end
-  local px, py = mouse_to_viewport()
+  local px, py = mouse_to_px(vim.fn.getmousepos())
   if not px then
     return
   end
@@ -767,11 +814,18 @@ local function handle_mouse_move()
 end
 
 local function handle_mouse_down(button)
-  local px, py, pos = mouse_to_viewport()
-  if pos and pos.winid == state.win and pos.winrow == 1 and button == "left" then
-    prompt_url()
-    return
+  local pos = vim.fn.getmousepos()
+  if pos and pos.winid == state.win and button == "left" then
+    if pos.winrow == 1 then
+      prompt_url()
+      return
+    end
+    if pos.winrow == 2 and (pos.wincol or 0) >= 2 and (pos.wincol or 0) <= 10 then
+      go_home()
+      return
+    end
   end
+  local px, py = mouse_to_px(pos)
   if not px then
     return
   end
@@ -783,7 +837,7 @@ local function handle_mouse_drag()
   if now - state.last_hover_ms < 25 then
     return
   end
-  local px, py = mouse_to_viewport()
+  local px, py = mouse_to_px(vim.fn.getmousepos())
   if not px then
     return
   end
@@ -792,22 +846,57 @@ local function handle_mouse_drag()
 end
 
 local function handle_mouse_up(button)
-  local px, py = mouse_to_viewport()
+  local px, py = mouse_to_px(vim.fn.getmousepos())
   if not px then
     return
   end
   send_input({ cmd = "mouseup", x = px, y = py, button = button })
 end
 
-local function handle_wheel(delta_x, delta_y)
-  local px, py = mouse_to_viewport()
+local function flush_wheel_scroll()
+  local dx = state.scroll_acc_x
+  local dy = state.scroll_acc_y
+  local px = state.scroll_last_px
+  local py = state.scroll_last_py
+  state.scroll_acc_x = 0
+  state.scroll_acc_y = 0
+  state.scroll_last_px = nil
+  state.scroll_last_py = nil
+  if dx == 0 and dy == 0 then
+    return
+  end
   send_input({
     cmd = "scroll",
     x = px or math.floor(state.vw / 2),
     y = py or math.floor(state.vh / 2),
-    deltaX = delta_x,
-    deltaY = delta_y,
+    deltaX = dx,
+    deltaY = dy,
   })
+end
+
+local function handle_wheel(delta_x, delta_y)
+  local px, py = mouse_to_px(vim.fn.getmousepos())
+  state.scroll_acc_x = state.scroll_acc_x + delta_x
+  state.scroll_acc_y = state.scroll_acc_y + delta_y
+  if px and py then
+    state.scroll_last_px = px
+    state.scroll_last_py = py
+  end
+  if state.scroll_timer then
+    return
+  end
+  local timer = vim.uv.new_timer()
+  state.scroll_timer = timer
+  timer:start(SCROLL_COALESCE_MS, 0, function()
+    vim.schedule(function()
+      if state.scroll_timer == timer then
+        pcall(timer.stop, timer)
+        pcall(timer.close, timer)
+        state.scroll_timer = nil
+      end
+      flush_wheel_scroll()
+    end)
+  end)
 end
 
 -- Special key lookup table for direct interactive typing mode
@@ -840,7 +929,7 @@ local function get_special_keys()
   return SPECIAL_KEYS
 end
 
-local function enter_typing_mode()
+start_typing = function()
   if state.typing or not state.job then
     return
   end
@@ -914,11 +1003,13 @@ local function bind_keymaps(buf)
   local opts = { buffer = buf, silent = true, nowait = true }
 
   -- Direct interactive typing mode
-  vim.keymap.set("n", "i", enter_typing_mode, opts)
+  vim.keymap.set("n", "i", start_typing, opts)
 
   -- Navigation & prompts
   vim.keymap.set("n", "o", prompt_url, opts)
   vim.keymap.set("n", "g", prompt_url, opts)
+  vim.keymap.set("n", "/", prompt_url, opts)
+  vim.keymap.set("n", "h", go_home, opts)
   vim.keymap.set("n", "l", open_links_picker, opts)
   vim.keymap.set("n", "H", function()
     send_cmd({ cmd = "back" }, nil, true)
@@ -945,10 +1036,10 @@ local function bind_keymaps(buf)
 
   -- Smooth keyboard scrolling
   vim.keymap.set("n", "j", function()
-    send_input({ cmd = "scroll", deltaY = 160 })
+    send_input({ cmd = "scroll", deltaY = KEY_SCROLL_STEP_PX })
   end, opts)
   vim.keymap.set("n", "k", function()
-    send_input({ cmd = "scroll", deltaY = -160 })
+    send_input({ cmd = "scroll", deltaY = -KEY_SCROLL_STEP_PX })
   end, opts)
   vim.keymap.set("n", "<PageDown>", function()
     send_input({ cmd = "scroll", deltaY = math.floor(state.vh * 0.85) })
@@ -985,16 +1076,16 @@ local function bind_keymaps(buf)
     handle_mouse_up("middle")
   end, opts)
   vim.keymap.set("n", "<ScrollWheelDown>", function()
-    handle_wheel(0, 140)
+    handle_wheel(0, WHEEL_STEP_PX)
   end, opts)
   vim.keymap.set("n", "<ScrollWheelUp>", function()
-    handle_wheel(0, -140)
+    handle_wheel(0, -WHEEL_STEP_PX)
   end, opts)
   vim.keymap.set("n", "<ScrollWheelRight>", function()
-    handle_wheel(140, 0)
+    handle_wheel(WHEEL_STEP_PX, 0)
   end, opts)
   vim.keymap.set("n", "<ScrollWheelLeft>", function()
-    handle_wheel(-140, 0)
+    handle_wheel(-WHEEL_STEP_PX, 0)
   end, opts)
 
   -- Direct page keys in Normal mode
@@ -1149,7 +1240,12 @@ end
 --                  or "awrit" / "carbonyl"
 function M.open(url, opts)
   opts = type(opts) == "table" and opts or {}
-  local target = (type(url) == "string" and vim.trim(url) ~= "") and url or state.url or DEFAULT_URL
+  local target
+  if type(url) == "string" and vim.trim(url) ~= "" then
+    target = url
+  else
+    target = home_url()
+  end
   local normalized = normalize_url(target)
 
   local backend = opts.backend or "auto"
