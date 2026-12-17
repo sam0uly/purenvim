@@ -19,11 +19,13 @@ local CORE_MODULES = {
   "ui.modal",
   "ui.input",
   "ui.picker",
+  "ui.replace",
   "ui.chrome",
   "ui.notify",
   "ui.cmdline",
   "ui.whichkey",
   "ui.menu",
+  "ui.settings",
   "ui.help",
   "ui.dashboard",
   "ui.explorer",
@@ -37,6 +39,8 @@ local CORE_MODULES = {
   "tools.glow",
   "tools.terminal",
   "tools.crush",
+  "tools.media",
+  "tools.browser",
 }
 
 local LSP_SERVERS = {
@@ -156,6 +160,8 @@ function M.check()
     { bin = "crush", req = "info", msg = "crush missing; AI panel unavailable (optional)" },
     { bin = "glow", req = "info", msg = "glow missing; built-in Lua Glamour reader still works (optional)" },
     { bin = "lazygit", req = "info", msg = "lazygit missing; <leader>gG unavailable, Soft-Forge <leader>G still works (optional)" },
+    { bin = "ffmpeg", req = "info", msg = "ffmpeg missing; media thumbnail/frame extraction unavailable (optional)" },
+    { bin = "bun", req = "info", msg = "bun missing; built-in <leader>B Chromium web browser unavailable (optional)" },
   }
   for _, t in ipairs(tools) do
     if util.executable(t.bin) then
@@ -165,6 +171,18 @@ function M.check()
     else
       vim.health.info(t.msg)
     end
+  end
+
+  local browsers = {}
+  for _, bin in ipairs({ "google-chrome", "google-chrome-stable", "brave", "chromium", "chromium-browser" }) do
+    if util.executable(bin) then
+      browsers[#browsers + 1] = bin
+    end
+  end
+  if #browsers > 0 then
+    vim.health.ok("chromium browser: " .. table.concat(browsers, ", "))
+  else
+    vim.health.info("no Chromium browser (google-chrome/brave/chromium) found; <leader>B web browser unavailable (optional)")
   end
 
   -- Language servers

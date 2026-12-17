@@ -8,21 +8,42 @@ local stop_ns = vim.api.nvim_create_namespace("charm_dap_stop")
 local virt_ns = vim.api.nvim_create_namespace("charm_dap_virt")
 local ui_ns = vim.api.nvim_create_namespace("charm_dap_ui")
 local bar_ns = vim.api.nvim_create_namespace("charm_dap_toolbar")
+local hover_ns = vim.api.nvim_create_namespace("charm_dap_hover")
+local sidebar_hover_ns = vim.api.nvim_create_namespace("charm_dap_sidebar_hover")
 
 -- Persistent breakpoints for current project: { [abs_path] = { { line = N, condition = "..." }, ... } }
 local breakpoints = {}
 local temp_bp = nil -- { path = "...", line = N } for run_to_cursor
 
--- Active debug session state
+-- Persistent watches for current project: { { expr = "...", value = nil, type = nil, err = nil }, ... }
+local watches = {}
+
+-- Persistent console log (survives build errors before a DAP session starts)
+local console_log = {}
+
+-- Active debug session & build state
 local session = nil
 local last_spec = nil
+local build_status = nil -- non-nil string while compiling (e.g. "BUILDING")
 
--- UI handles
+-- UI handles & state
 local sidebar_buf = nil
 local sidebar_win = nil
 local toolbar_buf = nil
 local toolbar_win = nil
-local sidebar_actions = {} -- { [1-based line] = { kind = "frame"|"bp", ... } }
+local hover_win = nil
+local hover_buf = nil
+local sidebar_actions = {} -- { [1-based line] = { kind = ... } }
+local sidebar_hover_lnum = nil
+local toolbar_buttons = {} -- { { start_col = N, end_col = N, action = fn }, ... }
+
+local collapsed = {
+  watches = false,
+  variables = false,
+  stack = false,
+  breakpoints = false,
+  console = false,
+}
 
 local function notify(msg, level)
   pcall(function()
@@ -45,6 +66,10 @@ local function bp_store_path()
   return util.data_dir() .. "/breakpoints.json"
 end
 
+local function watch_store_path()
+  return util.data_dir() .. "/watches.json"
+end
+
 local function find_bin(name)
   if vim.fn.executable(name) == 1 then
     local p = vim.fn.exepath(name)
@@ -55,6 +80,7 @@ local function find_bin(name)
   local candidates = {
     vim.fn.expand("~/.local/share/nvim/mason/bin/" .. name),
     vim.fn.expand("~/go/bin/" .. name),
+    vim.fn.expand("~/.cargo/bin/" .. name),
     "/usr/local/bin/" .. name,
   }
   for _, p in ipairs(candidates) do
@@ -86,14 +112,94 @@ local function find_free_port()
   return port
 end
 
+local function parse_cli_args(raw)
+  local args = {}
+  if not raw or raw == "" then
+    return args
+  end
+  local cur = {}
+  local quote = nil
+  local i = 1
+  local len = #raw
+  while i <= len do
+    local ch = raw:sub(i, i)
+    if quote then
+      if ch == "\\" and quote == '"' and i < len then
+        i = i + 1
+        cur[#cur + 1] = raw:sub(i, i)
+      elseif ch == quote then
+        quote = nil
+      else
+        cur[#cur + 1] = ch
+      end
+    else
+      if ch == '"' or ch == "'" then
+        quote = ch
+      elseif ch:match("%s") then
+        if #cur > 0 then
+          args[#args + 1] = table.concat(cur)
+          cur = {}
+        end
+      else
+        cur[#cur + 1] = ch
+      end
+    end
+    i = i + 1
+  end
+  if #cur > 0 then
+    args[#args + 1] = table.concat(cur)
+  end
+  return args
+end
+
 local function ensure_hl()
   local ok, bg_hl = pcall(vim.api.nvim_get_hl, 0, { name = "CharmFloat", link = false })
   local bg = (ok and bg_hl and bg_hl.bg) or nil
   vim.api.nvim_set_hl(0, "CharmDapBorder", { fg = "#6B50FF", bg = bg })
+
+  local ok_s, s_hl = pcall(vim.api.nvim_get_hl, 0, { name = "CharmString", link = false })
+  if not ok_s or not s_hl or vim.tbl_isempty(s_hl) then
+    vim.api.nvim_set_hl(0, "CharmString", { link = "String" })
+  end
+
+  local ok_n, n_hl = pcall(vim.api.nvim_get_hl, 0, { name = "CharmNumber", link = false })
+  if not ok_n or not n_hl or vim.tbl_isempty(n_hl) then
+    vim.api.nvim_set_hl(0, "CharmNumber", { link = "Number" })
+  end
 end
 
+local function value_hl(val, vtype)
+  local s = vim.trim(tostring(val or ""))
+  local t = tostring(vtype or ""):lower()
+  if s == "" then
+    return "CharmFaint"
+  end
+  if s:match('^".*"$') or s:match("^'.*'$") or s:match("^`.*`$") or t:find("string", 1, true) or t == "str" then
+    return "CharmString"
+  end
+  if
+    s:match("^%-?%d+%.?%d*$")
+    or s:match("^0[xX]%x+$")
+    or t:find("int", 1, true)
+    or t:find("float", 1, true)
+    or t:find("usize", 1, true)
+    or t:find("isize", 1, true)
+    or t:find("double", 1, true)
+  then
+    return "CharmNumber"
+  end
+  return "CharmAccent"
+end
+
+-- Forward declarations for UI + DAP sync
+local render_toolbar
+local render_sidebar
+local open_sidebar
+local sync_file_breakpoints
+local evaluate_all_watches
+
 -- ============================================================================
--- Persistent Breakpoints & Gutter Signs
+-- Persistent Breakpoints & Watches
 -- ============================================================================
 
 local function save_breakpoints()
@@ -135,6 +241,38 @@ local function load_breakpoints()
       if #valid > 0 then
         breakpoints[path] = valid
       end
+    end
+  end
+end
+
+local function save_watches()
+  local all = util.read_json(watch_store_path())
+  if type(all) ~= "table" then
+    all = {}
+  end
+  local exprs = {}
+  for _, w in ipairs(watches) do
+    if w.expr and w.expr ~= "" then
+      exprs[#exprs + 1] = w.expr
+    end
+  end
+  all[project_root()] = exprs
+  util.write_json(watch_store_path(), all)
+end
+
+local function load_watches()
+  watches = {}
+  local all = util.read_json(watch_store_path())
+  if type(all) ~= "table" then
+    return
+  end
+  local proj = all[project_root()]
+  if type(proj) ~= "table" then
+    return
+  end
+  for _, expr in ipairs(proj) do
+    if type(expr) == "string" and expr ~= "" then
+      watches[#watches + 1] = { expr = expr }
     end
   end
 end
@@ -204,30 +342,38 @@ local function render_stop_sign(path, lnum)
 end
 
 local function render_inline_vars()
-  if not session or session.status ~= "paused" or not session.stopped_path or not session.variables then
+  if not session or session.status ~= "paused" or not session.stopped_path then
     return
   end
   local target = norm_path(session.stopped_path)
   local var_map = {}
-  for _, v in ipairs(session.variables) do
+  for _, v in ipairs(session.variables or {}) do
     if v.name and v.name ~= "" and v.value and v.value ~= "" then
       var_map[v.name] = v.value
+    end
+  end
+  for _, w in ipairs(watches) do
+    if w.expr and w.expr:match("^[%a_][%w_]*$") and w.value and w.value ~= "" and not var_map[w.expr] then
+      var_map[w.expr] = w.value
     end
   end
   if vim.tbl_isempty(var_map) then
     return
   end
 
+  local stopped_lnum = session.stopped_line or 1
+
   for _, win in ipairs(vim.api.nvim_list_wins()) do
     if vim.api.nvim_win_is_valid(win) then
       local buf = vim.api.nvim_win_get_buf(win)
       if norm_path(vim.api.nvim_buf_get_name(buf)) == target then
         vim.api.nvim_buf_clear_namespace(buf, virt_ns, 0, -1)
-        local top = vim.fn.line("w0", win)
-        local bot = vim.fn.line("w$", win)
         local max_line = vim.api.nvim_buf_line_count(buf)
-        top = math.max(1, math.min(top, max_line))
-        bot = math.max(top, math.min(bot, max_line))
+        local top = math.max(1, math.min(vim.fn.line("w0", win), max_line))
+        local bot = math.max(top, math.min(vim.fn.line("w$", win), max_line))
+        -- Focus around the stopped line within the visible viewport
+        top = math.max(top, stopped_lnum - 40)
+        bot = math.min(bot, stopped_lnum + 40)
         local lines = vim.api.nvim_buf_get_lines(buf, top - 1, bot, false)
         for i, text in ipairs(lines) do
           local row0 = (top - 1) + (i - 1)
@@ -274,11 +420,6 @@ function M.has_breakpoint(buf, lnum)
   end
   return false
 end
-
--- Forward declarations for UI + DAP sync
-local render_toolbar
-local render_sidebar
-local sync_file_breakpoints
 
 local function set_or_toggle_bp(path, lnum, condition, force_set)
   if not path or path == "" or not lnum or lnum < 1 then
@@ -383,7 +524,55 @@ function M.clear_breakpoints()
 end
 
 -- ============================================================================
--- Floating Top Debug Toolbar & Right Crush Sidebar
+-- Console Helpers
+-- ============================================================================
+
+local function clear_console()
+  console_log = {}
+  if session then
+    session.console = console_log
+  end
+end
+
+local function append_console(text, category)
+  local raw = tostring(text or ""):gsub("\r", "")
+  local split = vim.split(raw, "\n", { plain = true })
+  for i, line in ipairs(split) do
+    if i < #split or line ~= "" then
+      console_log[#console_log + 1] = { text = line, category = category or "stdout" }
+    end
+  end
+  if #console_log > 300 then
+    local trimmed = {}
+    for i = #console_log - 299, #console_log do
+      trimmed[#trimmed + 1] = console_log[i]
+    end
+    console_log = trimmed
+  end
+  if session then
+    session.console = console_log
+  end
+  if sidebar_win and vim.api.nvim_win_is_valid(sidebar_win) then
+    render_sidebar()
+  end
+end
+
+local function show_build_error(title, output)
+  build_status = nil
+  render_toolbar()
+  collapsed.console = false
+  append_console("── " .. title .. " ──\n", "error")
+  if output and vim.trim(output) ~= "" then
+    append_console(output .. "\n", "stderr")
+  else
+    append_console("(no compiler output captured)\n", "stderr")
+  end
+  open_sidebar()
+  notify(title .. " — see Debug Console", "fail")
+end
+
+-- ============================================================================
+-- Clickable Floating Top Debug Toolbar
 -- ============================================================================
 
 local function close_toolbar()
@@ -391,63 +580,124 @@ local function close_toolbar()
     pcall(vim.api.nvim_win_close, toolbar_win, true)
   end
   toolbar_win = nil
+  toolbar_buttons = {}
   if toolbar_buf and vim.api.nvim_buf_is_valid(toolbar_buf) then
     pcall(vim.api.nvim_buf_delete, toolbar_buf, { force = true })
   end
   toolbar_buf = nil
 end
 
+local function find_editor_win()
+  for _, win in ipairs(vim.api.nvim_list_wins()) do
+    if vim.api.nvim_win_is_valid(win) and win ~= toolbar_win and win ~= sidebar_win and win ~= hover_win then
+      local cfg = vim.api.nvim_win_get_config(win)
+      if not cfg or cfg.relative == "" then
+        return win
+      end
+    end
+  end
+  return nil
+end
+
+local function handle_toolbar_click()
+  local mp = vim.fn.getmousepos()
+  local clicked_col = mp and mp.wincol or 0
+  local target_action = nil
+  for _, btn in ipairs(toolbar_buttons) do
+    if clicked_col >= btn.start_col and clicked_col <= btn.end_col then
+      target_action = btn.action
+      break
+    end
+  end
+  local ed = find_editor_win()
+  if ed and vim.api.nvim_win_is_valid(ed) then
+    pcall(vim.api.nvim_set_current_win, ed)
+  end
+  if target_action then
+    vim.schedule(target_action)
+  end
+end
+
 render_toolbar = function()
-  if not util.has_ui() or not session then
+  if not util.has_ui() or (not session and not build_status) then
     close_toolbar()
     return
   end
   ensure_hl()
 
-  local status_icon = "●"
-  local status_text = "STARTING"
+  local status_text = "⋯ STARTING"
   local status_hl = "CharmInfo"
-  if session.status == "paused" then
-    local loc = ""
-    if session.stopped_path and session.stopped_line then
-      loc = " " .. vim.fn.fnamemodify(session.stopped_path, ":t") .. ":" .. session.stopped_line
+  if build_status then
+    status_text = "⋯ " .. build_status
+    status_hl = "CharmInfo"
+  elseif session then
+    if session.status == "paused" then
+      local loc = ""
+      if session.stopped_path and session.stopped_line then
+        loc = " " .. vim.fn.fnamemodify(session.stopped_path, ":t") .. ":" .. session.stopped_line
+      end
+      status_text = "● PAUSED" .. loc
+      status_hl = "CharmWarn"
+    elseif session.status == "running" then
+      status_text = "● RUNNING"
+      status_hl = "CharmSuccess"
     end
-    status_text = "PAUSED" .. loc
-    status_hl = "CharmWarn"
-  elseif session.status == "running" then
-    status_text = "RUNNING"
-    status_hl = "CharmSuccess"
   end
 
-  local chunks = {
-    { " ", "CharmFloat" },
-    { status_icon .. " " .. status_text, status_hl },
-    { "  │  ", "CharmSep" },
-    { "F5", "CharmHintKey" },
-    { " continue", "CharmHintDesc" },
-    { " • ", "CharmSep" },
-    { "F10", "CharmHintKey" },
-    { " over", "CharmHintDesc" },
-    { " • ", "CharmSep" },
-    { "F11", "CharmHintKey" },
-    { " into", "CharmHintDesc" },
-    { " • ", "CharmSep" },
-    { "S-F11", "CharmHintKey" },
-    { " out", "CharmHintDesc" },
-    { " • ", "CharmSep" },
-    { "e", "CharmHintKey" },
-    { " eval", "CharmHintDesc" },
-    { " • ", "CharmSep" },
-    { "q", "CharmHintKey" },
-    { " stop ", "CharmHintDesc" },
-  }
+  local chunks = {}
+  toolbar_buttons = {}
+  local cur_col = 1 -- 1-based display column
 
-  local total_w = 0
-  for _, c in ipairs(chunks) do
-    total_w = total_w + util.display_width(c[1])
+  local function push_chunk(text, hl)
+    chunks[#chunks + 1] = { text, hl }
+    cur_col = cur_col + util.display_width(text)
   end
+
+  local function push_btn(label, hl, action)
+    local start_col = cur_col
+    push_chunk(label, hl)
+    local end_col = cur_col - 1
+    toolbar_buttons[#toolbar_buttons + 1] = {
+      start_col = start_col,
+      end_col = end_col,
+      action = action,
+    }
+  end
+
+  push_chunk(" ", "CharmFloat")
+  push_chunk(status_text, status_hl)
+  push_chunk("  │  ", "CharmSep")
+
+  push_btn("[▶ F5]", "CharmSuccess", function()
+    M.continue()
+  end)
+  push_chunk(" ", "CharmFloat")
+  push_btn("[⏭ F10]", "CharmHintKey", function()
+    M.step_over()
+  end)
+  push_chunk(" ", "CharmFloat")
+  push_btn("[⬇ F11]", "CharmHintKey", function()
+    M.step_into()
+  end)
+  push_chunk(" ", "CharmFloat")
+  push_btn("[⬆ S-F11]", "CharmHintKey", function()
+    M.step_out()
+  end)
+  push_chunk(" ", "CharmFloat")
+  push_btn("[↻]", "CharmInfo", function()
+    M.restart()
+  end)
+  push_chunk(" ", "CharmFloat")
+  push_btn("[■]", "CharmError", function()
+    M.terminate()
+  end)
+  push_chunk(" ", "CharmFloat")
+
+  local total_w = cur_col - 1
   local width = math.min(vim.o.columns - 4, math.max(36, total_w))
   local col = math.max(0, math.floor((vim.o.columns - (width + 2)) / 2))
+  local has_tabline = vim.o.showtabline == 2 or (vim.o.showtabline == 1 and #vim.api.nvim_list_tabpages() > 1)
+  local row = has_tabline and 1 or 0
 
   if not toolbar_buf or not vim.api.nvim_buf_is_valid(toolbar_buf) then
     toolbar_buf = vim.api.nvim_create_buf(false, true)
@@ -455,10 +705,33 @@ render_toolbar = function()
     vim.bo[toolbar_buf].bufhidden = "wipe"
     vim.bo[toolbar_buf].swapfile = false
     vim.bo[toolbar_buf].filetype = "charm_dap_toolbar"
+
+    local bmap = function(lhs, fn)
+      vim.keymap.set("n", lhs, fn, { buffer = toolbar_buf, nowait = true, silent = true })
+    end
+    bmap("<LeftMouse>", handle_toolbar_click)
+    bmap("<F5>", function()
+      M.continue()
+    end)
+    bmap("<F10>", function()
+      M.step_over()
+    end)
+    bmap("<F11>", function()
+      M.step_into()
+    end)
+    bmap("<S-F11>", function()
+      M.step_out()
+    end)
+    bmap("q", function()
+      local ed = find_editor_win()
+      if ed and vim.api.nvim_win_is_valid(ed) then
+        pcall(vim.api.nvim_set_current_win, ed)
+      end
+    end)
   end
 
   vim.bo[toolbar_buf].modifiable = true
-  vim.api.nvim_buf_set_lines(toolbar_buf, 0, -1, false, { "" })
+  vim.api.nvim_buf_set_lines(toolbar_buf, 0, -1, false, { string.rep(" ", width) })
   vim.bo[toolbar_buf].modifiable = false
 
   vim.api.nvim_buf_clear_namespace(toolbar_buf, bar_ns, 0, -1)
@@ -470,14 +743,14 @@ render_toolbar = function()
 
   local cfg = {
     relative = "editor",
-    row = 1,
+    row = row,
     col = col,
     width = width,
     height = 1,
     style = "minimal",
     border = "rounded",
-    zindex = 45,
-    focusable = false,
+    zindex = 55,
+    focusable = true,
   }
 
   if toolbar_win and vim.api.nvim_win_is_valid(toolbar_win) then
@@ -488,52 +761,354 @@ render_toolbar = function()
       toolbar_win = win
       vim.wo[win].winhighlight = "Normal:CharmFloat,NormalFloat:CharmFloat,FloatBorder:CharmDapBorder"
       vim.wo[win].wrap = false
+      vim.wo[win].cursorline = false
     end
   end
 end
 
-local function close_sidebar()
-  if sidebar_win and vim.api.nvim_win_is_valid(sidebar_win) then
-    pcall(vim.api.nvim_win_close, sidebar_win, true)
+-- ============================================================================
+-- Hover Popup (M.hover)
+-- ============================================================================
+
+local function close_hover()
+  if hover_win and vim.api.nvim_win_is_valid(hover_win) then
+    pcall(vim.api.nvim_win_close, hover_win, true)
   end
-  sidebar_win = nil
+  hover_win = nil
+  if hover_buf and vim.api.nvim_buf_is_valid(hover_buf) then
+    pcall(vim.api.nvim_buf_delete, hover_buf, { force = true })
+  end
+  hover_buf = nil
 end
 
-local function append_console(text, category)
-  if not session then
+local function show_hover_popup(expr, result, vtype, err_msg)
+  close_hover()
+  if not util.has_ui() then
     return
   end
-  session.console = session.console or {}
-  local raw = tostring(text or ""):gsub("\r", "")
-  local split = vim.split(raw, "\n", { plain = true })
-  for i, line in ipairs(split) do
-    if i < #split or line ~= "" then
-      session.console[#session.console + 1] = { text = line, category = category or "stdout" }
+  ensure_hl()
+
+  local lines = {}
+  local marks = {}
+
+  local function push(chunks)
+    lines[#lines + 1] = ""
+    marks[#marks + 1] = { #lines - 1, chunks }
+  end
+
+  if err_msg then
+    push({
+      { " " .. expr .. " ", "CharmKey" },
+      { "— ", "CharmSep" },
+      { util.truncate(tostring(err_msg), 60), "CharmError" },
+      { " ", "CharmFloat" },
+    })
+  else
+    local header = {
+      { " " .. expr, "CharmKey" },
+    }
+    if vtype and vtype ~= "" then
+      header[#header + 1] = { " :" .. util.truncate(vtype, 32), "CharmFaint" }
+    end
+    header[#header + 1] = { " ", "CharmFloat" }
+    push(header)
+
+    local raw_lines = vim.split(tostring(result or "(nil)"):gsub("\r", ""), "\n", { plain = true })
+    local max_show = math.min(#raw_lines, 16)
+    local vhl = value_hl(result, vtype)
+    for i = 1, max_show do
+      push({
+        { " " .. util.truncate(raw_lines[i], 74) .. " ", vhl },
+      })
+    end
+    if #raw_lines > max_show then
+      push({
+        { " … (" .. (#raw_lines - max_show) .. " more lines) ", "CharmFaint" },
+      })
     end
   end
-  if #session.console > 200 then
-    local trimmed = {}
-    for i = #session.console - 199, #session.console do
-      trimmed[#trimmed + 1] = session.console[i]
+
+  local width = 20
+  for _, m in ipairs(marks) do
+    local w = 0
+    for _, c in ipairs(m[2]) do
+      w = w + util.display_width(c[1])
     end
-    session.console = trimmed
+    if w > width then
+      width = w
+    end
   end
-  if sidebar_win and vim.api.nvim_win_is_valid(sidebar_win) then
+  width = math.min(math.max(24, width), math.max(24, vim.o.columns - 6))
+  local height = #lines
+
+  hover_buf = vim.api.nvim_create_buf(false, true)
+  vim.bo[hover_buf].buftype = "nofile"
+  vim.bo[hover_buf].bufhidden = "wipe"
+  vim.bo[hover_buf].swapfile = false
+  vim.bo[hover_buf].filetype = "charm_dap_hover"
+
+  vim.bo[hover_buf].modifiable = true
+  vim.api.nvim_buf_set_lines(hover_buf, 0, -1, false, lines)
+  vim.bo[hover_buf].modifiable = false
+
+  vim.api.nvim_buf_clear_namespace(hover_buf, hover_ns, 0, -1)
+  for _, m in ipairs(marks) do
+    vim.api.nvim_buf_set_extmark(hover_buf, hover_ns, m[1], 0, {
+      virt_text = m[2],
+      virt_text_pos = "overlay",
+      priority = 90,
+    })
+  end
+
+  local ok, win = pcall(vim.api.nvim_open_win, hover_buf, false, {
+    relative = "cursor",
+    row = 1,
+    col = 0,
+    width = width,
+    height = height,
+    style = "minimal",
+    border = "rounded",
+    zindex = 60,
+    focusable = true,
+  })
+  if not ok then
+    close_hover()
+    return
+  end
+  hover_win = win
+  vim.wo[win].winhighlight = "Normal:CharmFloat,NormalFloat:CharmFloat,FloatBorder:CharmDapBorder"
+  vim.wo[win].wrap = false
+
+  for _, key in ipairs({ "<Esc>", "q" }) do
+    vim.keymap.set("n", key, close_hover, { buffer = hover_buf, nowait = true, silent = true })
+  end
+
+  local origin_buf = vim.api.nvim_get_current_buf()
+  local grp = vim.api.nvim_create_augroup("charm_dap_hover_close", { clear = true })
+  vim.api.nvim_create_autocmd({ "CursorMoved", "CursorMovedI", "InsertEnter", "BufLeave" }, {
+    group = grp,
+    buffer = origin_buf,
+    once = true,
+    callback = function()
+      close_hover()
+      pcall(vim.api.nvim_del_augroup_by_id, grp)
+    end,
+  })
+end
+
+local function get_visual_or_word()
+  local mode = vim.fn.mode()
+  if mode == "v" or mode == "V" or mode == "\22" then
+    local start_pos = vim.fn.getpos("v")
+    local end_pos = vim.fn.getpos(".")
+    local srow, scol = start_pos[2], start_pos[3]
+    local erow, ecol = end_pos[2], end_pos[3]
+    if srow > erow or (srow == erow and scol > ecol) then
+      srow, erow = erow, srow
+      scol, ecol = ecol, scol
+    end
+    local lines = vim.api.nvim_buf_get_lines(0, srow - 1, erow, false)
+    if #lines > 0 then
+      if #lines == 1 then
+        lines[1] = lines[1]:sub(scol, ecol)
+      else
+        lines[1] = lines[1]:sub(scol)
+        lines[#lines] = lines[#lines]:sub(1, ecol)
+      end
+      local text = vim.trim(table.concat(lines, " "))
+      if text ~= "" then
+        return text
+      end
+    end
+  end
+  return vim.trim(vim.fn.expand("<cword>") or "")
+end
+
+function M.hover(expr)
+  if not M.is_active() then
+    notify("no active debug session", "warn")
+    return
+  end
+  if session.status ~= "paused" then
+    notify("pause execution to inspect values", "info")
+    return
+  end
+  local expression = vim.trim(expr or get_visual_or_word())
+  if expression == "" then
+    notify("place cursor on a variable or select an expression", "info")
+    return
+  end
+  session:request("evaluate", {
+    expression = expression,
+    frameId = session.active_frame_id,
+    context = "hover",
+  }, function(err, body)
+    if err then
+      show_hover_popup(expression, nil, nil, err)
+      return
+    end
+    local res = body and body.result or "(nil)"
+    local vtype = body and body.type or nil
+    show_hover_popup(expression, res, vtype, nil)
+  end)
+end
+
+-- ============================================================================
+-- Watches & Variable Tree State
+-- ============================================================================
+
+evaluate_all_watches = function()
+  if not session or session.status ~= "paused" or #watches == 0 then
+    if sidebar_win and vim.api.nvim_win_is_valid(sidebar_win) then
+      render_sidebar()
+    end
+    return
+  end
+  local s = session
+  local frame_id = s.active_frame_id
+  local pending = #watches
+  for _, w in ipairs(watches) do
+    s:request("evaluate", {
+      expression = w.expr,
+      frameId = frame_id,
+      context = "watch",
+    }, function(err, body)
+      if session ~= s then
+        return
+      end
+      if err then
+        w.value = nil
+        w.type = nil
+        w.err = tostring(err)
+      else
+        w.value = body and body.result or "(nil)"
+        w.type = body and body.type or ""
+        w.err = nil
+      end
+      pending = pending - 1
+      if pending <= 0 then
+        if sidebar_win and vim.api.nvim_win_is_valid(sidebar_win) then
+          render_sidebar()
+        end
+        render_inline_vars()
+      end
+    end)
+  end
+end
+
+function M.add_watch(expr)
+  local function commit(val)
+    val = vim.trim(val or "")
+    if val == "" then
+      return
+    end
+    for _, w in ipairs(watches) do
+      if w.expr == val then
+        notify("watch already exists: " .. val, "info")
+        return
+      end
+    end
+    watches[#watches + 1] = { expr = val }
+    save_watches()
+    collapsed.watches = false
+    if session and session.status == "paused" then
+      evaluate_all_watches()
+    elseif sidebar_win and vim.api.nvim_win_is_valid(sidebar_win) then
+      render_sidebar()
+    end
+    notify("added watch: " .. val, "okay")
+  end
+
+  if expr and expr ~= "" then
+    commit(expr)
+    return
+  end
+
+  local default = ""
+  local cur_buf = vim.api.nvim_get_current_buf()
+  if vim.bo[cur_buf].filetype ~= "charm_dap" and vim.bo[cur_buf].buftype == "" then
+    default = vim.fn.expand("<cword>") or ""
+  end
+
+  require("charm.ui.input").ask({
+    prompt = "add watch expression",
+    default = default,
+    placeholder = "e.g. len(items) or user.Name",
+  }, function(val)
+    if val then
+      commit(val)
+    end
+  end)
+end
+
+local function toggle_var_node(node, force_expand)
+  if not session or not node or not node.variablesReference or node.variablesReference <= 0 then
+    return
+  end
+  session.expanded_vars = session.expanded_vars or {}
+  local is_open = session.expanded_vars[node.key] == true
+
+  if is_open and not force_expand then
+    session.expanded_vars[node.key] = nil
     render_sidebar()
+    return
   end
+
+  session.expanded_vars[node.key] = true
+  if node.children then
+    render_sidebar()
+    return
+  end
+
+  node.loading = true
+  render_sidebar()
+
+  local s = session
+  s:request("variables", { variablesReference = node.variablesReference }, function(err, body)
+    if session ~= s then
+      return
+    end
+    node.loading = false
+    local kids = {}
+    if not err and body and type(body.variables) == "table" then
+      for idx, v in ipairs(body.variables) do
+        local cname = v.name or ("[" .. idx .. "]")
+        kids[#kids + 1] = {
+          scope = node.scope,
+          name = cname,
+          type = v.type or "",
+          value = v.value or "",
+          variablesReference = v.variablesReference or 0,
+          depth = (node.depth or 0) + 1,
+          key = node.key .. "." .. cname .. "#" .. idx,
+          parent = node,
+        }
+      end
+    end
+    node.children = kids
+    if sidebar_win and vim.api.nvim_win_is_valid(sidebar_win) then
+      render_sidebar()
+    end
+  end)
 end
 
 local function fetch_frame_state(frame_id)
   if not session or not frame_id then
     return
   end
-  session.active_frame_id = frame_id
-  session.variables = {}
-  session:request("scopes", { frameId = frame_id }, function(err, body)
-    if err or not body or type(body.scopes) ~= "table" or not session then
+  local s = session
+  s.active_frame_id = frame_id
+  s.variables = {}
+  s.expanded_vars = {}
+  s:request("scopes", { frameId = frame_id }, function(err, body)
+    if session ~= s then
+      return
+    end
+    if err or not body or type(body.scopes) ~= "table" then
       if sidebar_win and vim.api.nvim_win_is_valid(sidebar_win) then
         render_sidebar()
       end
+      evaluate_all_watches()
       return
     end
     local scopes = body.scopes
@@ -542,26 +1117,31 @@ local function fetch_frame_state(frame_id)
 
     local function done_one()
       pending = pending - 1
-      if pending <= 0 and session then
-        session.variables = collected
+      if pending <= 0 and session == s then
+        s.variables = collected
         if sidebar_win and vim.api.nvim_win_is_valid(sidebar_win) then
           render_sidebar()
         end
         render_inline_vars()
+        evaluate_all_watches()
       end
     end
 
-    for _, sc in ipairs(scopes) do
+    for s_idx, sc in ipairs(scopes) do
       if sc.variablesReference and sc.variablesReference > 0 and not sc.expensive then
         pending = pending + 1
-        session:request("variables", { variablesReference = sc.variablesReference }, function(verr, vbody)
+        s:request("variables", { variablesReference = sc.variablesReference }, function(verr, vbody)
           if not verr and vbody and type(vbody.variables) == "table" then
-            for _, v in ipairs(vbody.variables) do
+            for v_idx, v in ipairs(vbody.variables) do
+              local vname = v.name or ""
               collected[#collected + 1] = {
                 scope = sc.name or "Locals",
-                name = v.name or "",
+                name = vname,
                 type = v.type or "",
                 value = v.value or "",
+                variablesReference = v.variablesReference or 0,
+                depth = 0,
+                key = (sc.name or "s" .. s_idx) .. "::" .. vname .. "#" .. v_idx,
               }
             end
           end
@@ -573,6 +1153,7 @@ local function fetch_frame_state(frame_id)
       if sidebar_win and vim.api.nvim_win_is_valid(sidebar_win) then
         render_sidebar()
       end
+      evaluate_all_watches()
     end
   end)
 end
@@ -581,19 +1162,23 @@ local function refresh_stopped_state(thread_id)
   if not session then
     return
   end
-  thread_id = thread_id or session.thread_id or 1
-  session.thread_id = thread_id
-  session:request("stackTrace", { threadId = thread_id, startFrame = 0, levels = 20 }, function(err, body)
-    if err or not body or type(body.stackFrames) ~= "table" or not session then
+  local s = session
+  thread_id = thread_id or s.thread_id or 1
+  s.thread_id = thread_id
+  s:request("stackTrace", { threadId = thread_id, startFrame = 0, levels = 25 }, function(err, body)
+    if session ~= s then
       return
     end
-    session.frames = body.stackFrames
-    local top = session.frames[1]
+    if err or not body or type(body.stackFrames) ~= "table" then
+      return
+    end
+    s.frames = body.stackFrames
+    local top = s.frames[1]
     if top then
       local path = top.source and top.source.path or nil
       local line = top.line or 1
-      session.stopped_path = path
-      session.stopped_line = line
+      s.stopped_path = path
+      s.stopped_line = line
       if path and path ~= "" and vim.fn.filereadable(path) == 1 then
         layout.open_file(path, nil, { lnum = line, col = top.column or 1 })
         render_stop_sign(path, line)
@@ -609,6 +1194,47 @@ local function refresh_stopped_state(thread_id)
   end)
 end
 
+-- ============================================================================
+-- IDE-Grade Interactive Crush Debug Sidebar
+-- ============================================================================
+
+local function clear_sidebar_hover()
+  sidebar_hover_lnum = nil
+  if sidebar_buf and vim.api.nvim_buf_is_valid(sidebar_buf) then
+    pcall(vim.api.nvim_buf_clear_namespace, sidebar_buf, sidebar_hover_ns, 0, -1)
+  end
+end
+
+local function set_sidebar_hover(lnum)
+  if not sidebar_buf or not vim.api.nvim_buf_is_valid(sidebar_buf) then
+    return
+  end
+  if not sidebar_win or not vim.api.nvim_win_is_valid(sidebar_win) then
+    return
+  end
+  if not lnum or not sidebar_actions[lnum] then
+    clear_sidebar_hover()
+    return
+  end
+  if sidebar_hover_lnum == lnum then
+    return
+  end
+  sidebar_hover_lnum = lnum
+  pcall(vim.api.nvim_buf_clear_namespace, sidebar_buf, sidebar_hover_ns, 0, -1)
+  pcall(vim.api.nvim_buf_set_extmark, sidebar_buf, sidebar_hover_ns, lnum - 1, 0, {
+    line_hl_group = "CursorLine",
+    priority = 30,
+  })
+end
+
+local function close_sidebar()
+  clear_sidebar_hover()
+  if sidebar_win and vim.api.nvim_win_is_valid(sidebar_win) then
+    pcall(vim.api.nvim_win_close, sidebar_win, true)
+  end
+  sidebar_win = nil
+end
+
 render_sidebar = function()
   if not sidebar_buf or not vim.api.nvim_buf_is_valid(sidebar_buf) then
     return
@@ -616,11 +1242,13 @@ render_sidebar = function()
   if not sidebar_win or not vim.api.nvim_win_is_valid(sidebar_win) then
     return
   end
+  ensure_hl()
 
-  local width = math.max(30, vim.api.nvim_win_get_width(sidebar_win) - 2)
+  local width = math.max(32, vim.api.nvim_win_get_width(sidebar_win) - 2)
   local lines = {}
-  local marks = {} -- { row0, chunks }
+  local marks = {}
   sidebar_actions = {}
+  clear_sidebar_hover()
 
   local function add_line(text, chunks)
     lines[#lines + 1] = text or ""
@@ -630,24 +1258,32 @@ render_sidebar = function()
     return #lines
   end
 
-  local function add_section(title, right)
-    local used = util.display_width(title) + 1
+  local function add_section(id, title, right)
+    local is_collapsed = collapsed[id] == true
+    local icon = is_collapsed and "▸" or "▾"
+    local label = " " .. icon .. " " .. title .. " "
+    local used = util.display_width(label)
     local right_w = right and right ~= "" and (util.display_width(right) + 1) or 0
     local rule_w = math.max(2, width - used - right_w)
     local chunks = {
-      { " " .. title .. " ", "CharmSection" },
+      { label, "CharmSection" },
       { string.rep("─", rule_w), "CharmSep" },
     }
     if right and right ~= "" then
       chunks[#chunks + 1] = { " " .. right, "CharmFaint" }
     end
-    add_line("", chunks)
+    local row = add_line("", chunks)
+    sidebar_actions[row] = { kind = "section", id = id }
+    return not is_collapsed
   end
 
   -- Header
   local status_badge = "● IDLE"
   local status_hl = "CharmMuted"
-  if session then
+  if build_status then
+    status_badge = "⋯ " .. build_status
+    status_hl = "CharmInfo"
+  elseif session then
     if session.status == "paused" then
       status_badge = "● PAUSED"
       status_hl = "CharmWarn"
@@ -655,63 +1291,144 @@ render_sidebar = function()
       status_badge = "● RUNNING"
       status_hl = "CharmSuccess"
     else
-      status_badge = "● STARTING"
+      status_badge = "⋯ STARTING"
       status_hl = "CharmInfo"
     end
   end
   add_line("", {
     { " Debug ", "CharmPrimary" },
     { status_badge, status_hl },
-    { "  (e eval • r refresh • q hide)", "CharmFaint" },
+  })
+  add_line("", {
+    { " w", "CharmHintKey" },
+    { " watch", "CharmHintDesc" },
+    { " • ", "CharmSep" },
+    { "e", "CharmHintKey" },
+    { " eval", "CharmHintDesc" },
+    { " • ", "CharmSep" },
+    { "d", "CharmHintKey" },
+    { " del", "CharmHintDesc" },
+    { " • ", "CharmSep" },
+    { "q", "CharmHintKey" },
+    { " hide", "CharmHintDesc" },
   })
   add_line("")
 
-  -- Variables section
-  local vars = (session and session.variables) or {}
-  add_section("Variables", tostring(#vars))
-  if #vars == 0 then
-    add_line("", { { "  (pause execution to inspect variables)", "CharmFaint" } })
-  else
-    for i = 1, math.min(#vars, 40) do
-      local v = vars[i]
-      local name = util.truncate(v.name, 16)
-      local val = util.truncate((v.value or ""):gsub("%s+", " "), math.max(10, width - #name - 6))
-      local chunks = {
-        { "  " .. name, "CharmPrimary" },
-      }
-      if v.type and v.type ~= "" then
-        local t = util.truncate(v.type, 12)
-        chunks[#chunks + 1] = { " :" .. t, "CharmDim" }
+  -- 1. Watches
+  if add_section("watches", "Watches", tostring(#watches)) then
+    if #watches == 0 then
+      add_line("", { { "  (press w to add a watch expression)", "CharmFaint" } })
+    else
+      for idx, w in ipairs(watches) do
+        local expr = util.truncate(w.expr, 18)
+        local chunks = {
+          { "  " .. expr, "CharmKey" },
+          { " = ", "CharmSep" },
+        }
+        if w.err then
+          chunks[#chunks + 1] = { util.truncate(w.err:gsub("%s+", " "), math.max(8, width - #expr - 6)), "CharmError" }
+        elseif w.value ~= nil then
+          local vtext = util.truncate(tostring(w.value):gsub("%s+", " "), math.max(8, width - #expr - 6))
+          chunks[#chunks + 1] = { vtext, value_hl(w.value, w.type) }
+        else
+          chunks[#chunks + 1] = { "(pause to evaluate)", "CharmFaint" }
+        end
+        local row = add_line("", chunks)
+        sidebar_actions[row] = { kind = "watch", index = idx }
       end
-      chunks[#chunks + 1] = { " = ", "CharmSep" }
-      chunks[#chunks + 1] = { val, "CharmSuccess" }
-      add_line("", chunks)
     end
   end
   add_line("")
 
-  -- Call Stack section
+  -- 2. Variables (Interactive Expandable Tree)
+  local vars = (session and session.variables) or {}
+  local expanded_map = (session and session.expanded_vars) or {}
+  if add_section("variables", "Variables", tostring(#vars)) then
+    if #vars == 0 then
+      add_line("", { { "  (pause execution to inspect variables)", "CharmFaint" } })
+    else
+      local rendered_count = 0
+      local max_rows = 120
+
+      local function render_var_node(node)
+        if rendered_count >= max_rows then
+          return
+        end
+        rendered_count = rendered_count + 1
+        local depth = node.depth or 0
+        local indent = string.rep("  ", depth + 1)
+        local has_kids = (node.variablesReference or 0) > 0
+        local is_open = has_kids and expanded_map[node.key] == true
+        local twisty = has_kids and (is_open and "▾ " or "▸ ") or "  "
+
+        local prefix_w = util.display_width(indent) + 2
+        local name = util.truncate(node.name or "", math.max(8, math.min(18, width - prefix_w - 8)))
+        local chunks = {
+          { indent .. twisty, has_kids and "CharmPrimary" or "CharmFaint" },
+          { name, "CharmKey" },
+        }
+        local used_w = prefix_w + util.display_width(name)
+
+        if node.type and node.type ~= "" and width - used_w > 14 then
+          local tstr = " :" .. util.truncate(node.type, 12)
+          chunks[#chunks + 1] = { tstr, "CharmFaint" }
+          used_w = used_w + util.display_width(tstr)
+        end
+
+        local val_raw = node.loading and "loading…" or (node.value or ""):gsub("%s+", " ")
+        local avail = math.max(6, width - used_w - 3)
+        chunks[#chunks + 1] = { " = ", "CharmSep" }
+        chunks[#chunks + 1] = {
+          util.truncate(val_raw, avail),
+          node.loading and "CharmFaint" or value_hl(node.value, node.type),
+        }
+
+        local row = add_line("", chunks)
+        sidebar_actions[row] = { kind = "var", node = node }
+
+        if is_open and node.children then
+          if #node.children == 0 then
+            add_line("", { { indent .. "    (empty)", "CharmFaint" } })
+          else
+            for _, child in ipairs(node.children) do
+              render_var_node(child)
+            end
+          end
+        end
+      end
+
+      for _, v in ipairs(vars) do
+        render_var_node(v)
+      end
+    end
+  end
+  add_line("")
+
+  -- 3. Call Stack
   local frames = (session and session.frames) or {}
-  add_section("Call Stack", tostring(#frames))
-  if #frames == 0 then
-    add_line("", { { "  (no active stack frames)", "CharmFaint" } })
-  else
-    for i, f in ipairs(frames) do
-      local is_cur = session and f.id == session.active_frame_id
-      local fname = f.name or ("frame #" .. i)
-      local file = f.source and f.source.path and vim.fn.fnamemodify(f.source.path, ":t") or ""
-      local loc = file ~= "" and (file .. ":" .. (f.line or 1)) or ""
-      local row = add_line("", {
-        { is_cur and " ▶ " or "   ", is_cur and "CharmSuccess" or "CharmFaint" },
-        { util.truncate(fname, 20), is_cur and "CharmSecondary" or "CharmFile" },
-        { loc ~= "" and ("  " .. loc) or "", "CharmDim" },
-      })
-      sidebar_actions[row] = { kind = "frame", frame = f }
+  if add_section("stack", "Call Stack", tostring(#frames)) then
+    if #frames == 0 then
+      add_line("", { { "  (no active stack frames)", "CharmFaint" } })
+    else
+      for i, f in ipairs(frames) do
+        local is_cur = session and f.id == session.active_frame_id
+        local fname = f.name or ("frame #" .. i)
+        local file = f.source and f.source.path and vim.fn.fnamemodify(f.source.path, ":t") or ""
+        local loc = file ~= "" and (file .. ":" .. (f.line or 1)) or ""
+        local idx_label = "#" .. i .. " "
+        local row = add_line("", {
+          { is_cur and "▶ " or "  ", is_cur and "CharmSuccess" or "CharmFaint" },
+          { idx_label, "CharmFaint" },
+          { util.truncate(fname, 18), is_cur and "CharmSecondary" or "CharmFile" },
+          { loc ~= "" and ("  " .. util.truncate(loc, math.max(8, width - 26))) or "", "CharmFaint" },
+        })
+        sidebar_actions[row] = { kind = "frame", frame = f }
+      end
     end
   end
   add_line("")
 
-  -- Breakpoints section
+  -- 4. Breakpoints
   local all_bps = {}
   local sorted_paths = vim.tbl_keys(breakpoints)
   table.sort(sorted_paths)
@@ -720,45 +1437,49 @@ render_sidebar = function()
       all_bps[#all_bps + 1] = { path = p, line = bp.line, condition = bp.condition }
     end
   end
-  add_section("Breakpoints", tostring(#all_bps))
-  if #all_bps == 0 then
-    add_line("", { { "  (no breakpoints — toggle with <leader>db)", "CharmFaint" } })
-  else
-    for _, bp in ipairs(all_bps) do
-      local is_cond = bp.condition and bp.condition ~= ""
-      local label = util.truncate(util.relpath(bp.path), 24) .. ":" .. bp.line
-      local chunks = {
-        { is_cond and " ◆ " or " ● ", is_cond and "CharmWarn" or "CharmError" },
-        { label, "CharmFile" },
-      }
-      if is_cond then
-        chunks[#chunks + 1] = { " [" .. util.truncate(bp.condition, 14) .. "]", "CharmWarn" }
+  if add_section("breakpoints", "Breakpoints", tostring(#all_bps)) then
+    if #all_bps == 0 then
+      add_line("", { { "  (no breakpoints — toggle with F9 / <leader>db)", "CharmFaint" } })
+    else
+      for _, bp in ipairs(all_bps) do
+        local is_cond = bp.condition and bp.condition ~= ""
+        local label = util.truncate(util.relpath(bp.path), 24) .. ":" .. bp.line
+        local chunks = {
+          { is_cond and " ◆ " or " ● ", is_cond and "CharmWarn" or "CharmError" },
+          { label, "CharmFile" },
+        }
+        if is_cond then
+          chunks[#chunks + 1] = { " [" .. util.truncate(bp.condition, 14) .. "]", "CharmWarn" }
+        end
+        local row = add_line("", chunks)
+        sidebar_actions[row] = { kind = "bp", path = bp.path, line = bp.line }
       end
-      local row = add_line("", chunks)
-      sidebar_actions[row] = { kind = "bp", path = bp.path, line = bp.line }
     end
   end
   add_line("")
 
-  -- Console section
-  local console = (session and session.console) or {}
-  add_section("Console", tostring(#console))
-  if #console == 0 then
-    add_line("", { { "  (program output & eval results appear here)", "CharmFaint" } })
-  else
-    local start_idx = math.max(1, #console - 29)
-    for i = start_idx, #console do
-      local item = console[i]
-      local hl = "CharmDim"
-      if item.category == "stderr" or item.category == "error" then
-        hl = "CharmError"
-      elseif item.category == "eval" then
-        hl = "CharmAccent"
+  -- 5. Console
+  if add_section("console", "Console", tostring(#console_log)) then
+    if #console_log == 0 then
+      add_line("", { { "  (program output, build errors & evals appear here)", "CharmFaint" } })
+    else
+      local start_idx = math.max(1, #console_log - 39)
+      for i = start_idx, #console_log do
+        local item = console_log[i]
+        local hl = "CharmDim"
+        if item.category == "stderr" or item.category == "error" then
+          hl = "CharmError"
+        elseif item.category == "eval_expr" then
+          hl = "CharmKey"
+        elseif item.category == "eval" then
+          hl = "CharmAccent"
+        end
+        add_line("", { { "  " .. util.truncate(item.text, width - 2), hl } })
       end
-      add_line("", { { "  " .. util.truncate(item.text, width - 2), hl } })
     end
   end
 
+  local cur_pos = vim.api.nvim_win_get_cursor(sidebar_win)
   vim.bo[sidebar_buf].modifiable = true
   vim.api.nvim_buf_set_lines(sidebar_buf, 0, -1, false, lines)
   vim.bo[sidebar_buf].modifiable = false
@@ -771,9 +1492,36 @@ render_sidebar = function()
       priority = 80,
     })
   end
+
+  if cur_pos and cur_pos[1] then
+    local clamped = math.max(1, math.min(cur_pos[1], #lines))
+    pcall(vim.api.nvim_win_set_cursor, sidebar_win, { clamped, 0 })
+  end
 end
 
-local function open_sidebar()
+local function activate_sidebar_row(row)
+  local act = sidebar_actions[row]
+  if not act then
+    return
+  end
+  if act.kind == "section" then
+    collapsed[act.id] = not collapsed[act.id]
+    render_sidebar()
+  elseif act.kind == "var" and act.node then
+    toggle_var_node(act.node, false)
+  elseif act.kind == "frame" and act.frame then
+    local path = act.frame.source and act.frame.source.path
+    if path and path ~= "" and vim.fn.filereadable(path) == 1 then
+      layout.open_file(path, nil, { lnum = act.frame.line or 1, col = act.frame.column or 1 })
+      render_stop_sign(path, act.frame.line or 1)
+    end
+    fetch_frame_state(act.frame.id)
+  elseif act.kind == "bp" then
+    layout.open_file(act.path, nil, { lnum = act.line, col = 1 })
+  end
+end
+
+open_sidebar = function()
   if sidebar_win and vim.api.nvim_win_is_valid(sidebar_win) then
     render_sidebar()
     return
@@ -794,27 +1542,93 @@ local function open_sidebar()
 
     map("<CR>", function()
       local row = vim.api.nvim_win_get_cursor(0)[1]
+      activate_sidebar_row(row)
+    end)
+
+    map("<LeftMouse>", function()
+      local mp = vim.fn.getmousepos()
+      if mp and mp.winid == sidebar_win and mp.line and mp.line >= 1 then
+        pcall(vim.api.nvim_set_current_win, sidebar_win)
+        local max_l = vim.api.nvim_buf_line_count(sidebar_buf)
+        local target = math.max(1, math.min(mp.line, max_l))
+        pcall(vim.api.nvim_win_set_cursor, sidebar_win, { target, 0 })
+        activate_sidebar_row(target)
+      end
+    end)
+
+    map("<MouseMove>", function()
+      local mp = vim.fn.getmousepos()
+      if mp and mp.winid == sidebar_win and mp.line and mp.line >= 1 then
+        set_sidebar_hover(mp.line)
+      else
+        clear_sidebar_hover()
+      end
+    end)
+
+    map("<PageDown>", "<C-f>")
+    map("<PageUp>", "<C-b>")
+
+    vim.api.nvim_create_autocmd({ "BufLeave", "WinLeave" }, {
+      buffer = sidebar_buf,
+      callback = clear_sidebar_hover,
+    })
+
+    map("l", function()
+      local row = vim.api.nvim_win_get_cursor(0)[1]
       local act = sidebar_actions[row]
       if not act then
         return
       end
-      if act.kind == "frame" and act.frame then
-        local path = act.frame.source and act.frame.source.path
-        if path and path ~= "" and vim.fn.filereadable(path) == 1 then
-          layout.open_file(path, nil, { lnum = act.frame.line or 1, col = act.frame.column or 1 })
-          render_stop_sign(path, act.frame.line or 1)
+      if act.kind == "section" then
+        if collapsed[act.id] then
+          collapsed[act.id] = false
+          render_sidebar()
         end
-        fetch_frame_state(act.frame.id)
-      elseif act.kind == "bp" then
-        layout.open_file(act.path, nil, { lnum = act.line, col = 1 })
+      elseif act.kind == "var" and act.node then
+        toggle_var_node(act.node, true)
       end
+    end)
+
+    map("h", function()
+      local row = vim.api.nvim_win_get_cursor(0)[1]
+      local act = sidebar_actions[row]
+      if not act then
+        return
+      end
+      if act.kind == "section" then
+        if not collapsed[act.id] then
+          collapsed[act.id] = true
+          render_sidebar()
+        end
+      elseif act.kind == "var" and act.node and session then
+        session.expanded_vars = session.expanded_vars or {}
+        if session.expanded_vars[act.node.key] then
+          session.expanded_vars[act.node.key] = nil
+          render_sidebar()
+        elseif act.node.parent then
+          session.expanded_vars[act.node.parent.key] = nil
+          render_sidebar()
+        end
+      end
+    end)
+
+    map("w", function()
+      M.add_watch()
     end)
 
     map("d", function()
       local row = vim.api.nvim_win_get_cursor(0)[1]
       local act = sidebar_actions[row]
-      if act and act.kind == "bp" then
+      if not act then
+        return
+      end
+      if act.kind == "bp" then
         set_or_toggle_bp(act.path, act.line, nil, false)
+      elseif act.kind == "watch" and act.index and watches[act.index] then
+        local removed = table.remove(watches, act.index)
+        save_watches()
+        render_sidebar()
+        notify("removed watch: " .. (removed.expr or ""), "info")
       end
     end)
 
@@ -833,9 +1647,22 @@ local function open_sidebar()
     map("q", function()
       close_sidebar()
     end)
+
+    map("<F5>", function()
+      M.continue()
+    end)
+    map("<F10>", function()
+      M.step_over()
+    end)
+    map("<F11>", function()
+      M.step_into()
+    end)
+    map("<S-F11>", function()
+      M.step_out()
+    end)
   end
 
-  vim.cmd("botright 44vsplit")
+  vim.cmd("botright 46vsplit")
   sidebar_win = vim.api.nvim_get_current_win()
   vim.api.nvim_win_set_buf(sidebar_win, sidebar_buf)
   vim.wo[sidebar_win].winfixwidth = true
@@ -871,8 +1698,16 @@ local function cleanup_session(silent)
   local s = session
   session = nil
   temp_bp = nil
+  build_status = nil
+  close_hover()
   clear_stop_signs()
   close_toolbar()
+
+  for _, w in ipairs(watches) do
+    w.value = nil
+    w.type = nil
+    w.err = nil
+  end
 
   if s then
     s.closed = true
@@ -987,7 +1822,8 @@ local function create_session(adapter_id, write_fn)
     thread_id = 1,
     frames = {},
     variables = {},
-    console = {},
+    expanded_vars = {},
+    console = console_log,
     closed = false,
   }
 
@@ -1083,6 +1919,7 @@ local function create_session(adapter_id, write_fn)
         s.status = "running"
         s.stopped_path = nil
         s.stopped_line = nil
+        close_hover()
         clear_stop_signs()
         render_toolbar()
         if sidebar_win and vim.api.nvim_win_is_valid(sidebar_win) then
@@ -1098,7 +1935,6 @@ local function create_session(adapter_id, write_fn)
         end
       end
     elseif msg.type == "request" then
-      -- Respond cleanly to reverse requests (e.g. runInTerminal)
       s:respond(msg, false, nil, "not supported")
     end
   end
@@ -1147,14 +1983,15 @@ local function start_dap_handshake(s, launch_args)
     supportsRunInTerminalRequest = false,
   }, function(err)
     if err then
+      append_console("DAP initialize failed: " .. tostring(err) .. "\n", "error")
       notify("DAP initialize failed: " .. tostring(err), "fail")
       cleanup_session(true)
       return
     end
     s:request("launch", launch_args, function(lerr)
       if lerr then
+        append_console("DAP launch failed: " .. tostring(lerr) .. "\n", "error")
         notify("DAP launch failed: " .. tostring(lerr), "fail")
-        append_console("launch error: " .. tostring(lerr) .. "\n", "error")
         cleanup_session(true)
       end
     end)
@@ -1231,6 +2068,7 @@ local function launch_tcp_adapter(spec)
           vim.defer_fn(try_connect, 100)
         else
           vim.schedule(function()
+            append_console("could not connect to " .. spec.adapter_id .. " on port " .. port .. "\n", "error")
             notify("could not connect to " .. spec.adapter_id .. " on port " .. port, "fail")
             cleanup_session(true)
           end)
@@ -1334,6 +2172,8 @@ local function launch_spec(spec)
   if session then
     cleanup_session(true)
   end
+  build_status = nil
+  clear_console()
   last_spec = spec
   if spec.transport == "stdio" then
     launch_stdio_adapter(spec)
@@ -1343,7 +2183,7 @@ local function launch_spec(spec)
 end
 
 -- ============================================================================
--- Auto-Detected Language Adapters (Go, Rust, C/C++, Python, JS/TS)
+-- Zero-Config Language Detection & Interactive Launch Picker
 -- ============================================================================
 
 local function detect_nearest_go_test(buf, lnum)
@@ -1358,139 +2198,31 @@ local function detect_nearest_go_test(buf, lnum)
   return nil
 end
 
-local function start_go_session(buf, file, lnum)
-  local dlv = find_bin("dlv")
-  if not dlv then
-    notify("delve (dlv) not found in PATH or mason/bin", "fail")
-    return
-  end
-  local dir = vim.fn.fnamemodify(file, ":h")
-  local is_test = file:match("_test%.go$") ~= nil
-  local nearest_test = is_test and detect_nearest_go_test(buf, lnum) or nil
-
-  local function run_mode(mode, test_name)
-    local launch = {
-      type = "go",
-      request = "launch",
-      mode = mode,
-      program = dir,
-    }
-    if mode == "test" and test_name then
-      launch.args = { "-test.run", "^" .. test_name .. "$" }
+local function detect_nearest_rust_test(buf, lnum)
+  local lines = vim.api.nvim_buf_get_lines(buf, 0, lnum, false)
+  for i = #lines, 1, -1 do
+    local fn = lines[i]:match("^%s*f?n%s+([%w_]+)%s*%(")
+    if fn and i > 1 then
+      for j = i - 1, math.max(1, i - 4), -1 do
+        if lines[j]:match("#%[.*test.*%]") then
+          return fn
+        end
+      end
     end
-    launch_spec({
-      adapter_id = "go",
-      transport = "tcp",
-      cmd = dlv,
-      args = { "dap", "--listen=127.0.0.1:{{port}}" },
-      cwd = dir,
-      launch = launch,
-    })
   end
-
-  if is_test and nearest_test then
-    require("charm.ui.picker").open({
-      title = "debug go",
-      items = {
-        { text = "Debug nearest test (" .. nearest_test .. ")", mode = "test", test = nearest_test },
-        { text = "Debug all tests in package", mode = "test", test = nil },
-        { text = "Debug package (main)", mode = "debug", test = nil },
-      },
-      on_close = function(res)
-        if res and res.item then
-          run_mode(res.item.mode, res.item.test)
-        end
-      end,
-    })
-  else
-    run_mode(is_test and "test" or "debug", nil)
-  end
+  return nil
 end
 
-local function start_rust_session(file)
-  local codelldb = find_bin("codelldb")
-  if not codelldb then
-    notify("codelldb not found in PATH or mason/bin", "fail")
-    return
+local function detect_nearest_pytest(buf, lnum)
+  local lines = vim.api.nvim_buf_get_lines(buf, 0, lnum, false)
+  for i = #lines, 1, -1 do
+    local name = lines[i]:match("^%s*async%s+def%s+(test_[%w_]+)%s*%(")
+      or lines[i]:match("^%s*def%s+(test_[%w_]+)%s*%(")
+    if name then
+      return name
+    end
   end
-  local cargo_toml = vim.fs.find("Cargo.toml", { upward = true, path = vim.fn.fnamemodify(file, ":h") })[1]
-  local root = cargo_toml and vim.fn.fnamemodify(cargo_toml, ":h") or vim.fn.getcwd()
-  notify("building rust target with debug symbols...", "info")
-
-  vim.system({ "cargo", "build", "--message-format=json" }, { cwd = root, text = true }, function(res)
-    vim.schedule(function()
-      if res.code ~= 0 then
-        notify("cargo build failed (exit " .. tostring(res.code) .. ")", "fail")
-        return
-      end
-      local binary = nil
-      for _, line in ipairs(vim.split(res.stdout or "", "\n", { plain = true })) do
-        local ok, obj = pcall(vim.json.decode, line)
-        if ok and type(obj) == "table" and obj.reason == "compiler-artifact" and obj.executable then
-          binary = obj.executable
-        end
-      end
-      if not binary or vim.fn.executable(binary) == 0 then
-        notify("no debuggable rust executable found", "fail")
-        return
-      end
-      launch_spec({
-        adapter_id = "lldb",
-        transport = "tcp",
-        cmd = codelldb,
-        args = { "--port", "{{port}}" },
-        cwd = root,
-        launch = {
-          type = "lldb",
-          request = "launch",
-          program = binary,
-          cwd = root,
-          args = {},
-          stopOnEntry = false,
-        },
-      })
-    end)
-  end)
-end
-
-local function start_c_cpp_session(ft, file)
-  local codelldb = find_bin("codelldb")
-  if not codelldb then
-    notify("codelldb not found in PATH or mason/bin", "fail")
-    return
-  end
-  local compiler = (ft == "cpp" or ft == "cxx") and (find_bin("g++") or find_bin("clang++"))
-    or (find_bin("gcc") or find_bin("clang"))
-  if not compiler then
-    notify("no C/C++ compiler found in PATH", "fail")
-    return
-  end
-  local out = "/tmp/charm-dap-" .. vim.fn.fnamemodify(file, ":t:r")
-  notify("compiling " .. vim.fn.fnamemodify(file, ":t") .. " with -g...", "info")
-
-  vim.system({ compiler, "-g", "-O0", file, "-o", out }, { text = true }, function(res)
-    vim.schedule(function()
-      if res.code ~= 0 then
-        notify("compile failed: " .. util.truncate(vim.trim(res.stderr or ""), 60), "fail")
-        return
-      end
-      launch_spec({
-        adapter_id = "lldb",
-        transport = "tcp",
-        cmd = codelldb,
-        args = { "--port", "{{port}}" },
-        cwd = vim.fn.fnamemodify(file, ":h"),
-        launch = {
-          type = "lldb",
-          request = "launch",
-          program = out,
-          cwd = vim.fn.fnamemodify(file, ":h"),
-          args = {},
-          stopOnEntry = false,
-        },
-      })
-    end)
-  end)
+  return nil
 end
 
 local function find_debugpy_python()
@@ -1509,79 +2241,472 @@ local function find_debugpy_python()
   return nil
 end
 
-local function start_python_session(file)
-  local py = find_debugpy_python()
-  if not py then
-    notify("debugpy not installed (pip install debugpy)", "fail")
-    return
+local function require_codelldb()
+  local bin = find_bin("codelldb")
+  if not bin then
+    notify("codelldb not found — install codelldb (:MasonInstall codelldb)", "fail")
+    return nil
   end
-  launch_spec({
-    adapter_id = "python",
-    transport = "stdio",
-    cmd = py,
-    args = { "-m", "debugpy.adapter" },
-    cwd = vim.fn.fnamemodify(file, ":h"),
-    launch = {
-      type = "python",
-      request = "launch",
-      program = file,
-      cwd = vim.fn.fnamemodify(file, ":h"),
-      console = "internalConsole",
-      justMyCode = true,
-    },
-  })
+  return bin
 end
 
-local function start_js_session(ft, file)
-  local adapter = find_bin("js-debug-adapter")
-  if not adapter then
-    notify("js-debug-adapter not found in PATH or mason/bin", "fail")
+local function prompt_custom_binary_lldb(default_cwd)
+  local codelldb = require_codelldb()
+  if not codelldb then
     return
   end
-  local runtime = (ft == "typescript" or ft == "typescriptreact") and (find_bin("tsx") or find_bin("ts-node") or "node")
-    or "node"
-  launch_spec({
-    adapter_id = "pwa-node",
-    transport = "tcp",
-    cmd = adapter,
-    args = { "{{port}}" },
-    cwd = vim.fn.fnamemodify(file, ":h"),
-    launch = {
-      type = "pwa-node",
-      request = "launch",
-      name = "Launch file",
-      program = file,
-      runtimeExecutable = runtime,
-      cwd = vim.fn.fnamemodify(file, ":h"),
-      console = "internalConsole",
-    },
-  })
+  require("charm.ui.input").ask({
+    prompt = "path to binary (optional args after space)",
+    default = default_cwd .. "/",
+    placeholder = "/path/to/binary --flag value",
+  }, function(val)
+    if not val or vim.trim(val) == "" then
+      return
+    end
+    local parts = parse_cli_args(val)
+    local bin = table.remove(parts, 1)
+    if not bin or vim.fn.executable(bin) == 0 then
+      notify("binary is not executable: " .. tostring(bin), "fail")
+      return
+    end
+    launch_spec({
+      adapter_id = "lldb",
+      transport = "tcp",
+      cmd = codelldb,
+      args = { "--port", "{{port}}" },
+      cwd = default_cwd,
+      launch = {
+        type = "lldb",
+        request = "launch",
+        program = norm_path(bin),
+        cwd = default_cwd,
+        args = parts,
+        stopOnEntry = false,
+      },
+    })
+  end)
 end
 
-local function start_session_for_current_buf()
+local function run_cargo_build_and_debug(root, is_test, test_filter)
+  local codelldb = require_codelldb()
+  if not codelldb then
+    return
+  end
+  clear_console()
+  build_status = is_test and "BUILDING TESTS" or "BUILDING"
+  render_toolbar()
+  if sidebar_win and vim.api.nvim_win_is_valid(sidebar_win) then
+    render_sidebar()
+  end
+
+  local cmd = is_test and { "cargo", "test", "--no-run", "--message-format=json" }
+    or { "cargo", "build", "--message-format=json" }
+
+  vim.system(cmd, { cwd = root, text = true }, function(res)
+    vim.schedule(function()
+      if res.code ~= 0 then
+        local err_lines = {}
+        for _, line in ipairs(vim.split(res.stdout or "", "\n", { plain = true })) do
+          local ok, obj = pcall(vim.json.decode, line)
+          if ok and type(obj) == "table" and obj.reason == "compiler-message" and obj.message and obj.message.rendered then
+            err_lines[#err_lines + 1] = obj.message.rendered
+          end
+        end
+        local detail = #err_lines > 0 and table.concat(err_lines, "\n") or (res.stderr or "")
+        show_build_error("cargo build failed (exit " .. tostring(res.code) .. ")", detail)
+        return
+      end
+
+      local binary = nil
+      for _, line in ipairs(vim.split(res.stdout or "", "\n", { plain = true })) do
+        local ok, obj = pcall(vim.json.decode, line)
+        if ok and type(obj) == "table" and obj.reason == "compiler-artifact" and obj.executable then
+          if is_test then
+            if obj.profile and obj.profile.test then
+              binary = obj.executable
+            elseif not binary then
+              binary = obj.executable
+            end
+          else
+            binary = obj.executable
+          end
+        end
+      end
+
+      if not binary or vim.fn.executable(binary) == 0 then
+        show_build_error("no debuggable rust executable found", res.stderr or "")
+        return
+      end
+
+      local args = {}
+      if is_test and test_filter then
+        args = { test_filter, "--exact", "--nocapture" }
+      end
+
+      launch_spec({
+        adapter_id = "lldb",
+        transport = "tcp",
+        cmd = codelldb,
+        args = { "--port", "{{port}}" },
+        cwd = root,
+        launch = {
+          type = "lldb",
+          request = "launch",
+          program = binary,
+          cwd = root,
+          args = args,
+          stopOnEntry = false,
+        },
+      })
+    end)
+  end)
+end
+
+local function compile_and_debug_c_cpp(ft, file)
+  local codelldb = require_codelldb()
+  if not codelldb then
+    return
+  end
+  local is_cpp = ft == "cpp" or ft == "cxx"
+  local compiler = is_cpp and (find_bin("g++") or find_bin("clang++")) or (find_bin("gcc") or find_bin("clang"))
+  if not compiler then
+    notify("no C/C++ compiler found — install gcc or clang", "fail")
+    return
+  end
+
+  local out = "/tmp/charm-dap-" .. vim.fn.fnamemodify(file, ":t:r")
+  local dir = vim.fn.fnamemodify(file, ":h")
+  clear_console()
+  build_status = "BUILDING"
+  render_toolbar()
+  if sidebar_win and vim.api.nvim_win_is_valid(sidebar_win) then
+    render_sidebar()
+  end
+
+  vim.system({ compiler, "-g", "-O0", file, "-o", out }, { cwd = dir, text = true }, function(res)
+    vim.schedule(function()
+      if res.code ~= 0 then
+        local detail = (res.stderr and res.stderr ~= "" and res.stderr) or (res.stdout or "")
+        show_build_error(vim.fn.fnamemodify(compiler, ":t") .. " compile failed (exit " .. tostring(res.code) .. ")", detail)
+        return
+      end
+      launch_spec({
+        adapter_id = "lldb",
+        transport = "tcp",
+        cmd = codelldb,
+        args = { "--port", "{{port}}" },
+        cwd = dir,
+        launch = {
+          type = "lldb",
+          request = "launch",
+          program = out,
+          cwd = dir,
+          args = {},
+          stopOnEntry = false,
+        },
+      })
+    end)
+  end)
+end
+
+local function build_go_targets(buf, file, lnum)
+  local dir = vim.fn.fnamemodify(file, ":h")
+  local fname = vim.fn.fnamemodify(file, ":t")
+  local nearest_test = detect_nearest_go_test(buf, lnum)
+
+  local function run_dlv(mode, program, args)
+    local dlv = find_bin("dlv")
+    if not dlv then
+      notify("dlv not found — install dlv (go install github.com/go-delve/delve/cmd/dlv@latest)", "fail")
+      return
+    end
+    local launch = {
+      type = "go",
+      request = "launch",
+      mode = mode,
+      program = program,
+    }
+    if args and #args > 0 then
+      launch.args = args
+    end
+    launch_spec({
+      adapter_id = "go",
+      transport = "tcp",
+      cmd = dlv,
+      args = { "dap", "--listen=127.0.0.1:{{port}}" },
+      cwd = dir,
+      launch = launch,
+    })
+  end
+
+  local test_label = nearest_test and ("Debug nearest test (" .. nearest_test .. ")") or "Debug nearest test (all in pkg)"
+  return {
+    {
+      text = "Debug current file",
+      sub = fname,
+      run = function()
+        run_dlv("debug", file, nil)
+      end,
+    },
+    {
+      text = "Debug package (.)",
+      sub = util.relpath(dir),
+      run = function()
+        run_dlv("debug", dir, nil)
+      end,
+    },
+    {
+      text = test_label,
+      sub = "dlv test",
+      run = function()
+        local targs = nearest_test and { "-test.run", "^" .. nearest_test .. "$" } or nil
+        run_dlv("test", dir, targs)
+      end,
+    },
+    {
+      text = "Debug with custom args...",
+      sub = "dlv debug",
+      run = function()
+        require("charm.ui.input").ask({
+          prompt = "go program arguments",
+          placeholder = "e.g. --port 8080 --verbose",
+        }, function(val)
+          if val == nil then
+            return
+          end
+          run_dlv("debug", dir, parse_cli_args(val))
+        end)
+      end,
+    },
+  }
+end
+
+local function build_rust_targets(buf, file, lnum)
+  local cargo_toml = vim.fs.find("Cargo.toml", { upward = true, path = vim.fn.fnamemodify(file, ":h") })[1]
+  local root = cargo_toml and vim.fn.fnamemodify(cargo_toml, ":h") or vim.fn.getcwd()
+  local nearest = detect_nearest_rust_test(buf, lnum)
+  return {
+    {
+      text = "Build & Debug cargo binary",
+      sub = "cargo build",
+      run = function()
+        run_cargo_build_and_debug(root, false, nil)
+      end,
+    },
+    {
+      text = nearest and ("Debug cargo test (" .. nearest .. ")") or "Debug cargo test",
+      sub = "cargo test",
+      run = function()
+        run_cargo_build_and_debug(root, true, nearest)
+      end,
+    },
+    {
+      text = "Debug custom binary...",
+      sub = "codelldb",
+      run = function()
+        prompt_custom_binary_lldb(root)
+      end,
+    },
+  }
+end
+
+local function build_c_cpp_targets(ft, file)
+  local fname = vim.fn.fnamemodify(file, ":t")
+  local dir = vim.fn.fnamemodify(file, ":h")
+  return {
+    {
+      text = "Compile (-g) & Debug current file",
+      sub = fname,
+      run = function()
+        compile_and_debug_c_cpp(ft, file)
+      end,
+    },
+    {
+      text = "Debug custom binary...",
+      sub = "codelldb",
+      run = function()
+        prompt_custom_binary_lldb(dir)
+      end,
+    },
+  }
+end
+
+local function build_python_targets(buf, file, lnum)
+  local dir = vim.fn.fnamemodify(file, ":h")
+  local fname = vim.fn.fnamemodify(file, ":t")
+  local nearest = detect_nearest_pytest(buf, lnum)
+
+  local function run_py(launch_opts)
+    local py = find_debugpy_python()
+    if not py then
+      notify("debugpy not found — install debugpy (pip install debugpy or :MasonInstall debugpy)", "fail")
+      return
+    end
+    launch_spec({
+      adapter_id = "python",
+      transport = "stdio",
+      cmd = py,
+      args = { "-m", "debugpy.adapter" },
+      cwd = dir,
+      launch = launch_opts,
+    })
+  end
+
+  return {
+    {
+      text = "Debug current script",
+      sub = fname,
+      run = function()
+        run_py({
+          type = "python",
+          request = "launch",
+          program = file,
+          cwd = dir,
+          console = "internalConsole",
+          justMyCode = true,
+        })
+      end,
+    },
+    {
+      text = nearest and ("Debug pytest nearest (" .. nearest .. ")") or "Debug pytest nearest",
+      sub = "pytest",
+      run = function()
+        local pargs = { "-s", file }
+        if nearest then
+          pargs = { "-s", "-k", nearest, file }
+        end
+        run_py({
+          type = "python",
+          request = "launch",
+          module = "pytest",
+          args = pargs,
+          cwd = dir,
+          console = "internalConsole",
+          justMyCode = true,
+        })
+      end,
+    },
+    {
+      text = "Debug with custom args...",
+      sub = fname,
+      run = function()
+        require("charm.ui.input").ask({
+          prompt = "python script arguments",
+          placeholder = "e.g. --input data.csv --limit 10",
+        }, function(val)
+          if val == nil then
+            return
+          end
+          run_py({
+            type = "python",
+            request = "launch",
+            program = file,
+            args = parse_cli_args(val),
+            cwd = dir,
+            console = "internalConsole",
+            justMyCode = true,
+          })
+        end)
+      end,
+    },
+  }
+end
+
+local function build_js_targets(ft, file)
+  local dir = vim.fn.fnamemodify(file, ":h")
+  local fname = vim.fn.fnamemodify(file, ":t")
+  local is_ts = ft == "typescript" or ft == "typescriptreact"
+  return {
+    {
+      text = "Debug current file",
+      sub = fname,
+      run = function()
+        local adapter = find_bin("js-debug-adapter")
+        if not adapter then
+          notify("js-debug-adapter not found — install js-debug-adapter (:MasonInstall js-debug-adapter)", "fail")
+          return
+        end
+        local runtime = is_ts and (find_bin("tsx") or find_bin("ts-node") or "node") or "node"
+        launch_spec({
+          adapter_id = "pwa-node",
+          transport = "tcp",
+          cmd = adapter,
+          args = { "{{port}}" },
+          cwd = dir,
+          launch = {
+            type = "pwa-node",
+            request = "launch",
+            name = "Launch file",
+            program = file,
+            runtimeExecutable = runtime,
+            cwd = dir,
+            console = "internalConsole",
+          },
+        })
+      end,
+    },
+  }
+end
+
+local function detect_project_language()
+  local cwd = vim.fn.getcwd()
+  if vim.fn.filereadable(cwd .. "/go.mod") == 1 then
+    return "go"
+  elseif vim.fn.filereadable(cwd .. "/Cargo.toml") == 1 then
+    return "rust"
+  elseif vim.fn.filereadable(cwd .. "/pyproject.toml") == 1 or vim.fn.filereadable(cwd .. "/requirements.txt") == 1 then
+    return "python"
+  elseif vim.fn.filereadable(cwd .. "/package.json") == 1 then
+    return "javascript"
+  end
+  return nil
+end
+
+local function open_launch_picker()
   local buf = vim.api.nvim_get_current_buf()
   local ft = vim.bo[buf].filetype
   local file = norm_path(vim.api.nvim_buf_get_name(buf))
   local lnum = vim.api.nvim_win_get_cursor(0)[1]
 
   if file == "" or vim.bo[buf].buftype ~= "" then
-    notify("open a source file to start debugging", "warn")
+    local fallback_ft = detect_project_language()
+    if fallback_ft == "rust" then
+      ft = "rust"
+      file = vim.fn.getcwd() .. "/Cargo.toml"
+    elseif fallback_ft == "go" then
+      ft = "go"
+      file = vim.fn.getcwd() .. "/main.go"
+    else
+      notify("open a source file to start debugging", "warn")
+      return
+    end
+  end
+
+  local items = nil
+  if ft == "go" then
+    items = build_go_targets(buf, file, lnum)
+  elseif ft == "rust" then
+    items = build_rust_targets(buf, file, lnum)
+  elseif ft == "c" or ft == "cpp" or ft == "cxx" then
+    items = build_c_cpp_targets(ft, file)
+  elseif ft == "python" then
+    items = build_python_targets(buf, file, lnum)
+  elseif ft == "javascript" or ft == "javascriptreact" or ft == "typescript" or ft == "typescriptreact" then
+    items = build_js_targets(ft, file)
+  else
+    notify("no built-in debug adapter for filetype: " .. (ft ~= "" and ft or "unknown"), "warn")
     return
   end
 
-  if ft == "go" then
-    start_go_session(buf, file, lnum)
-  elseif ft == "rust" then
-    start_rust_session(file)
-  elseif ft == "c" or ft == "cpp" or ft == "cxx" then
-    start_c_cpp_session(ft, file)
-  elseif ft == "python" then
-    start_python_session(file)
-  elseif ft == "javascript" or ft == "javascriptreact" or ft == "typescript" or ft == "typescriptreact" then
-    start_js_session(ft, file)
-  else
-    notify("no built-in debug adapter for filetype: " .. (ft ~= "" and ft or "unknown"), "warn")
-  end
+  require("charm.ui.picker").open({
+    title = "Start Debugging",
+    items = items,
+    on_close = function(res)
+      if res and res.item and type(res.item.run) == "function" then
+        res.item.run()
+      end
+    end,
+  })
 end
 
 -- ============================================================================
@@ -1594,7 +2719,7 @@ end
 
 function M.continue()
   if not M.is_active() then
-    start_session_for_current_buf()
+    open_launch_picker()
     return
   end
   if session.status ~= "paused" then
@@ -1608,6 +2733,7 @@ function M.continue()
     end
     if session then
       session.status = "running"
+      close_hover()
       clear_stop_signs()
       render_toolbar()
       if sidebar_win and vim.api.nvim_win_is_valid(sidebar_win) then
@@ -1626,6 +2752,7 @@ local function step_cmd(command, label)
     notify("debugger must be paused to " .. label, "warn")
     return
   end
+  close_hover()
   session:request(command, { threadId = session.thread_id or 1 }, function(err)
     if err then
       notify(label .. " failed: " .. tostring(err), "fail")
@@ -1650,10 +2777,10 @@ function M.run_to_cursor()
     local buf = vim.api.nvim_get_current_buf()
     local path = norm_path(vim.api.nvim_buf_get_name(buf))
     local lnum = vim.api.nvim_win_get_cursor(0)[1]
-    if path ~= "" then
+    if path ~= "" and vim.bo[buf].buftype == "" then
       temp_bp = { path = path, line = lnum }
     end
-    start_session_for_current_buf()
+    open_launch_picker()
     return
   end
   if session.status ~= "paused" then
@@ -1684,6 +2811,8 @@ function M.eval(expr)
     if expression == "" then
       return
     end
+    collapsed.console = false
+    append_console("> " .. expression .. "\n", "eval_expr")
     session:request("evaluate", {
       expression = expression,
       frameId = session.active_frame_id,
@@ -1691,12 +2820,12 @@ function M.eval(expr)
     }, function(err, body)
       if err then
         local msg = "eval error: " .. tostring(err)
-        append_console(expression .. " => " .. msg .. "\n", "error")
+        append_console("= " .. msg .. "\n", "error")
         notify(msg, "fail")
         return
       end
       local res = body and body.result or "(nil)"
-      append_console(expression .. " => " .. res .. "\n", "eval")
+      append_console("= " .. res .. "\n", "eval")
       notify(expression .. " = " .. util.truncate(res:gsub("%s+", " "), 60), "okay")
     end)
   end
@@ -1725,6 +2854,7 @@ end
 
 function M.terminate()
   if not M.is_active() then
+    build_status = nil
     close_toolbar()
     return
   end
@@ -1760,6 +2890,7 @@ end
 function M.setup()
   ensure_hl()
   load_breakpoints()
+  load_watches()
   refresh_all_bp_signs()
 
   local group = vim.api.nvim_create_augroup("charm_dap", { clear = true })
@@ -1775,6 +2906,7 @@ function M.setup()
     group = group,
     callback = function()
       load_breakpoints()
+      load_watches()
       refresh_all_bp_signs()
       if sidebar_win and vim.api.nvim_win_is_valid(sidebar_win) then
         render_sidebar()
@@ -1790,8 +2922,11 @@ function M.setup()
   vim.api.nvim_create_autocmd("VimResized", {
     group = group,
     callback = function()
-      if session then
+      if session or build_status then
         render_toolbar()
+      end
+      if sidebar_win and vim.api.nvim_win_is_valid(sidebar_win) then
+        render_sidebar()
       end
     end,
   })
@@ -1799,7 +2934,7 @@ function M.setup()
   vim.api.nvim_create_autocmd("VimLeavePre", {
     group = group,
     callback = function()
-      if M.is_active() then
+      if session then
         cleanup_session(true)
       end
     end,

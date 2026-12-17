@@ -43,6 +43,8 @@ function M.setup()
     "core.edit",
     "tools.terminal",
     "tools.crush",
+    "tools.media",
+    "tools.browser",
     "ui.dashboard",
   }
   for _, name in ipairs(order) do

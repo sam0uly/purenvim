@@ -867,6 +867,13 @@ function M.setup()
         return
       end
 
+      -- Crayon is the sole syntax highlighting engine; disable LSP semantic tokens
+      -- while keeping all other LSP features (completion, hover, diagnostics, etc.) intact.
+      client.server_capabilities.semanticTokensProvider = nil
+      if vim.lsp.semantic_tokens and type(vim.lsp.semantic_tokens.stop) == "function" then
+        pcall(vim.lsp.semantic_tokens.stop, args.buf, client.id)
+      end
+
       if client:supports_method("textDocument/completion") then
         pcall(vim.lsp.completion.enable, true, client.id, args.buf, { autotrigger = true })
       end

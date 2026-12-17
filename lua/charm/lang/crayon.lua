@@ -1,3 +1,5 @@
+local core_state = require("charm.core.state")
+
 local M = {}
 
 local ns = vim.api.nvim_create_namespace("charm_crayon")
@@ -24,10 +26,13 @@ local SKIP_FT = {
 
 local ALLOW_SPECIAL_FT = {
   charm_forge_preview = true,
+  charm_preview = true,
   diff = true,
+  patch = true,
   git = true,
   gitcommit = true,
   gitconfig = true,
+  gitrebase = true,
 }
 
 local MAX_BYTES = 2 * 1024 * 1024
@@ -76,6 +81,52 @@ function M.bin_path()
   return resolve_bin()
 end
 
+local function syntax_engine()
+  local eng = core_state.get("lang.syntax_engine")
+  if eng == "crayon" or eng == "treesitter" or eng == "builtin" or eng == "auto" then
+    return eng
+  end
+  return "auto"
+end
+
+local function engine_allows_crayon()
+  local eng = syntax_engine()
+  return eng == "auto" or eng == "crayon"
+end
+
+local function is_active()
+  return state.enabled and engine_allows_crayon() and M.available()
+end
+
+local function apply_fallback_syntax(buf)
+  if not buf or not vim.api.nvim_buf_is_valid(buf) or not vim.api.nvim_buf_is_loaded(buf) then
+    return
+  end
+  if vim.bo[buf].buftype ~= "" then
+    return
+  end
+  local ft = vim.bo[buf].filetype or ""
+  if ft == "" or SKIP_FT[ft] or ft:sub(1, 6) == "charm_" then
+    return
+  end
+  local eng = syntax_engine()
+  if eng == "builtin" then
+    if vim.treesitter.highlighter and vim.treesitter.highlighter.active[buf] then
+      pcall(vim.treesitter.stop, buf)
+    end
+    pcall(function()
+      vim.bo[buf].syntax = ft
+    end)
+    return
+  end
+  local ok = pcall(vim.treesitter.start, buf)
+  if not ok then
+    pcall(function()
+      vim.bo[buf].syntax = ft
+    end)
+  end
+end
+
 local function stop_timer(buf)
   local t = state.timers[buf]
   if t then
@@ -90,7 +141,7 @@ local function stop_timer(buf)
 end
 
 local function should_highlight(buf, opts)
-  if not state.enabled then
+  if not is_active() then
     return false
   end
   if not buf or not vim.api.nvim_buf_is_valid(buf) then
@@ -100,7 +151,7 @@ local function should_highlight(buf, opts)
     return false
   end
   local ft = (opts and opts.ft) or vim.bo[buf].filetype or ""
-  if SKIP_FT[ft] then
+  if not (opts and opts.force) and SKIP_FT[ft] then
     return false
   end
   local bt = vim.bo[buf].buftype
@@ -124,7 +175,7 @@ local function apply_response(resp)
     return
   end
   local buf = meta.buf
-  if not state.enabled or not buf or not vim.api.nvim_buf_is_valid(buf) then
+  if not is_active() or not buf or not vim.api.nvim_buf_is_valid(buf) then
     return
   end
   if state.latest_req[buf] ~= resp.id then
@@ -144,12 +195,18 @@ local function apply_response(resp)
     return
   end
 
-  -- Disable slow regex syntax on buffers highlighted by Crayon while keeping
-  -- LSP semantic tokens, diagnostics, and Glow markdown untouched.
-  if not meta.keep_syntax and vim.bo[buf].buftype == "" and vim.bo[buf].syntax ~= "" then
-    pcall(function()
-      vim.bo[buf].syntax = ""
-    end)
+  -- Disable built-in regex :syntax and Treesitter highlighter on buffers
+  -- highlighted by Crayon so Crayon remains the single source of truth for
+  -- syntax colors (code and diffs).
+  if not meta.keep_syntax then
+    if vim.treesitter.highlighter and vim.treesitter.highlighter.active[buf] then
+      pcall(vim.treesitter.stop, buf)
+    end
+    if vim.bo[buf].syntax ~= "" then
+      pcall(function()
+        vim.bo[buf].syntax = ""
+      end)
+    end
   end
 
   vim.api.nvim_buf_clear_namespace(buf, ns, row_offset, end_row)
@@ -303,8 +360,22 @@ function M.highlight_buf(buf, opts)
   return true
 end
 
+function M.highlight_preview(buf, opts)
+  opts = vim.tbl_extend("force", {
+    force = true,
+    keep_syntax = false,
+  }, opts or {})
+  if opts.ft == nil and buf and vim.api.nvim_buf_is_valid(buf) then
+    local bft = vim.bo[buf].filetype or ""
+    if bft == "charm_preview" or bft == "charm_forge_preview" then
+      opts.ft = ""
+    end
+  end
+  return M.highlight_buf(buf, opts)
+end
+
 local function schedule_highlight(buf)
-  if not state.enabled or not buf or not vim.api.nvim_buf_is_valid(buf) then
+  if not is_active() or not buf or not vim.api.nvim_buf_is_valid(buf) then
     return
   end
   stop_timer(buf)
@@ -315,7 +386,7 @@ local function schedule_highlight(buf)
     0,
     vim.schedule_wrap(function()
       stop_timer(buf)
-      if state.enabled and vim.api.nvim_buf_is_valid(buf) then
+      if is_active() and vim.api.nvim_buf_is_valid(buf) then
         M.highlight_buf(buf)
       end
     end)
@@ -332,42 +403,57 @@ function M.clear_buf(buf)
   end
 end
 
-function M.toggle()
-  state.enabled = not state.enabled
-  if state.enabled then
+function M.refresh_all()
+  if is_active() then
     for _, buf in ipairs(vim.api.nvim_list_bufs()) do
       if vim.api.nvim_buf_is_loaded(buf) then
+        if vim.treesitter.highlighter and vim.treesitter.highlighter.active[buf] then
+          pcall(vim.treesitter.stop, buf)
+        end
         M.highlight_buf(buf)
       end
     end
-    pcall(function()
-      require("charm.ui.notify").push("crayon highlighting enabled", "okay")
-    end)
   else
     for _, buf in ipairs(vim.api.nvim_list_bufs()) do
       if vim.api.nvim_buf_is_valid(buf) then
         M.clear_buf(buf)
+        if vim.api.nvim_buf_is_loaded(buf) then
+          apply_fallback_syntax(buf)
+        end
       end
     end
+  end
+end
+
+function M.toggle()
+  state.enabled = not state.enabled
+  M.refresh_all()
+  if is_active() then
+    pcall(function()
+      require("charm.ui.notify").push("crayon highlighting enabled", "okay")
+    end)
+  else
     pcall(function()
       require("charm.ui.notify").push("crayon highlighting disabled", "info")
     end)
   end
-  return state.enabled
+  return is_active()
 end
 
 function M.is_enabled()
-  return state.enabled
+  return is_active()
 end
 
 function M.setup()
   vim.api.nvim_clear_autocmds({ group = group })
 
-  vim.api.nvim_create_autocmd({ "BufEnter", "BufReadPost", "FileType" }, {
+  vim.api.nvim_create_autocmd({ "BufEnter", "BufReadPost", "BufNewFile", "FileType" }, {
     group = group,
     callback = function(ev)
-      if state.enabled then
+      if is_active() then
         M.highlight_buf(ev.buf)
+      else
+        apply_fallback_syntax(ev.buf)
       end
     end,
   })
@@ -375,7 +461,7 @@ function M.setup()
   vim.api.nvim_create_autocmd({ "TextChanged", "TextChangedI" }, {
     group = group,
     callback = function(ev)
-      if state.enabled then
+      if is_active() then
         schedule_highlight(ev.buf)
       end
     end,
@@ -403,13 +489,7 @@ function M.setup()
     end,
   })
 
-  if state.enabled and M.available() then
-    for _, buf in ipairs(vim.api.nvim_list_bufs()) do
-      if vim.api.nvim_buf_is_loaded(buf) then
-        M.highlight_buf(buf)
-      end
-    end
-  end
+  M.refresh_all()
 end
 
 return M

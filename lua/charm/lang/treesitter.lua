@@ -1,9 +1,74 @@
 local util = require("charm.core.util")
+local state = require("charm.core.state")
 
 local M = {}
 
 local discovered_dirs = {}
 local stacks = {}
+
+local FUNCTION_NODES = {
+  function_declaration = true,
+  function_definition = true,
+  method_declaration = true,
+  function_item = true,
+  arrow_function = true,
+  function_expression = true,
+}
+
+local CLASS_NODES = {
+  class_declaration = true,
+  class_definition = true,
+  struct_specifier = true,
+  type_declaration = true,
+  struct_item = true,
+  impl_item = true,
+}
+
+local PARAM_NODES = {
+  parameter_declaration = true,
+  formal_parameter = true,
+  argument = true,
+}
+
+local BODY_TYPES = {
+  block = true,
+  compound_statement = true,
+  statement_block = true,
+  function_body = true,
+  class_body = true,
+  declaration_list = true,
+  field_declaration_list = true,
+  struct_body = true,
+  body = true,
+}
+
+local function ast_enabled()
+  return state.get("lang.treesitter_ast") ~= false
+end
+
+local function syntax_engine()
+  local eng = state.get("lang.syntax_engine")
+  if eng == "crayon" or eng == "treesitter" or eng == "builtin" or eng == "auto" then
+    return eng
+  end
+  return "auto"
+end
+
+local function should_ts_highlight()
+  local engine = syntax_engine()
+  if engine == "treesitter" then
+    return true
+  end
+  if engine == "crayon" or engine == "builtin" then
+    return false
+  end
+  -- "auto": highlight with Treesitter only when Crayon is unavailable
+  local ok, crayon = pcall(require, "charm.lang.crayon")
+  if ok and type(crayon.available) == "function" and crayon.available() then
+    return false
+  end
+  return true
+end
 
 local function add_rtp_if_exists(dir)
   if not dir or dir == "" or vim.fn.isdirectory(dir) == 0 then
@@ -63,11 +128,7 @@ local function clamp_pos(buf, row0, col0)
   return row1, col
 end
 
-local function select_node(buf, node)
-  if not node then
-    return
-  end
-  local sr, sc, er, ec = node:range()
+local function select_range(buf, sr, sc, er, ec)
   local end_row0, end_col0 = er, ec
   if end_col0 == 0 and end_row0 > sr then
     end_row0 = end_row0 - 1
@@ -86,9 +147,70 @@ local function select_node(buf, node)
     vim.api.nvim_feedkeys(esc, "nx", false)
   end
 
+  vim.fn.setpos("'<", { 0, srow, scol + 1, 0 })
+  vim.fn.setpos("'>", { 0, erow, ecol + 1, 0 })
   vim.api.nvim_win_set_cursor(0, { srow, scol })
   vim.cmd("normal! v")
   vim.api.nvim_win_set_cursor(0, { erow, ecol })
+end
+
+local function select_node(buf, node)
+  if not node then
+    return
+  end
+  local sr, sc, er, ec = node:range()
+  select_range(buf, sr, sc, er, ec)
+end
+
+local function find_ancestor(node, types)
+  local cur = node
+  while cur do
+    if types[cur:type()] then
+      return cur
+    end
+    cur = cur:parent()
+  end
+  return nil
+end
+
+local function find_body_node(node)
+  local body = node:field("body")
+  if type(body) == "table" and body[1] then
+    return body[1]
+  end
+  for child in node:iter_children() do
+    if child:named() and BODY_TYPES[child:type()] then
+      return child
+    end
+  end
+  return nil
+end
+
+local function inner_body_range(node)
+  local body = find_body_node(node)
+  if not body then
+    return node:range()
+  end
+  local first, last
+  for child in body:iter_children() do
+    if child:named() then
+      if not first then
+        first = child
+      end
+      last = child
+    end
+  end
+  if first and last then
+    local sr, sc = first:start()
+    local er, ec = last:end_()
+    return sr, sc, er, ec
+  end
+  local sr, sc, er, ec = body:range()
+  local line = vim.api.nvim_buf_get_lines(0, sr, sr + 1, false)[1] or ""
+  if line:sub(sc + 1, sc + 1) == "{" and (er > sr or ec > sc + 2) then
+    return sr, sc + 1, er, math.max(0, ec - 1)
+  end
+  return sr, sc, er, ec
 end
 
 local function get_node_at_cursor(buf)
@@ -101,6 +223,43 @@ local function get_node_at_cursor(buf)
     return node2
   end
   return nil
+end
+
+local function select_textobject(kind, inner)
+  if not ast_enabled() then
+    return
+  end
+  local buf = vim.api.nvim_get_current_buf()
+  local node = get_node_at_cursor(buf)
+  if not node then
+    return
+  end
+  local types = kind == "function" and FUNCTION_NODES
+    or kind == "class" and CLASS_NODES
+    or PARAM_NODES
+  local target = find_ancestor(node, types)
+  if not target then
+    return
+  end
+
+  local sr, sc, er, ec = target:range()
+  if inner then
+    if kind == "function" or kind == "class" then
+      sr, sc, er, ec = inner_body_range(target)
+    end
+  elseif kind == "param" then
+    local next_sib = target:next_sibling()
+    if next_sib and not next_sib:named() and next_sib:type() == "," then
+      er, ec = next_sib:end_()
+    else
+      local prev_sib = target:prev_sibling()
+      if prev_sib and not prev_sib:named() and prev_sib:type() == "," then
+        sr, sc = prev_sib:start()
+      end
+    end
+  end
+
+  select_range(buf, sr, sc, er, ec)
 end
 
 local function get_visual_node(buf)
@@ -213,6 +372,8 @@ function M.info()
   local ft = vim.bo[cur_buf].filetype
   local lang = ft ~= "" and (vim.treesitter.language.get_lang(ft) or ft) or ""
   local active = vim.treesitter.highlighter and vim.treesitter.highlighter.active[cur_buf] ~= nil
+  local ok_p, parser = pcall(vim.treesitter.get_parser, cur_buf)
+  local parser_attached = ok_p and parser ~= nil
   local win = vim.api.nvim_get_current_win()
   local fold_method = vim.wo[win].foldmethod
   local fold_expr = vim.wo[win].foldexpr
@@ -228,6 +389,8 @@ function M.info()
   add("  " .. string.rep("─", 60))
   add("  filetype:    " .. (ft ~= "" and ft or "(none)"))
   add("  language:    " .. (lang ~= "" and lang or "(none)"))
+  add("  engine:      " .. syntax_engine())
+  add("  ast:         " .. (ast_enabled() and (parser_attached and "● attached" or "○ no parser") or "○ disabled"))
   add("  highlighter: " .. (active and "● active" or "○ inactive"))
   add("  folding:     " .. fold_method .. (fold_method == "expr" and (" (" .. fold_expr .. ")") or ""))
   add("")
@@ -281,6 +444,20 @@ function M.info()
   })
 end
 
+local function set_ts_folding(buf, enable)
+  for _, win in ipairs(vim.api.nvim_list_wins()) do
+    if vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_buf(win) == buf then
+      if enable then
+        vim.wo[win].foldmethod = "expr"
+        vim.wo[win].foldexpr = "v:lua.vim.treesitter.foldexpr()"
+      elseif vim.wo[win].foldexpr == "v:lua.vim.treesitter.foldexpr()" then
+        vim.wo[win].foldmethod = "indent"
+        vim.wo[win].foldexpr = "0"
+      end
+    end
+  end
+end
+
 local function enable_for_buffer(buf)
   if not buf or not vim.api.nvim_buf_is_valid(buf) then
     return
@@ -292,15 +469,70 @@ local function enable_for_buffer(buf)
   if ft == "" or ft:sub(1, 6) == "charm_" then
     return
   end
-  local ok = pcall(vim.treesitter.start, buf)
-  if not ok then
+
+  local want_hl = should_ts_highlight()
+  local want_ast = ast_enabled()
+
+  if want_hl then
+    local ok = pcall(vim.treesitter.start, buf)
+    if ok then
+      set_ts_folding(buf, want_ast)
+    else
+      set_ts_folding(buf, false)
+      pcall(function()
+        vim.bo[buf].syntax = ft
+      end)
+    end
     return
   end
-  for _, win in ipairs(vim.api.nvim_list_wins()) do
-    if vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_buf(win) == buf then
-      vim.wo[win].foldmethod = "expr"
-      vim.wo[win].foldexpr = "v:lua.vim.treesitter.foldexpr()"
+
+  -- Crayon or builtin owns highlighting: stop Treesitter highlighter if active
+  if vim.treesitter.highlighter and vim.treesitter.highlighter.active[buf] then
+    pcall(vim.treesitter.stop, buf)
+  end
+
+  -- If builtin engine is explicitly selected, ensure built-in syntax is active
+  if syntax_engine() == "builtin" and vim.bo[buf].syntax == "" then
+    pcall(function()
+      vim.bo[buf].syntax = ft
+    end)
+  end
+
+  -- Structural AST features only (without starting the highlighter)
+  if want_ast then
+    local ok, parser = pcall(vim.treesitter.get_parser, buf)
+    if ok and parser then
+      set_ts_folding(buf, true)
+    else
+      set_ts_folding(buf, false)
     end
+  else
+    set_ts_folding(buf, false)
+  end
+end
+
+function M.refresh_all()
+  for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.api.nvim_buf_is_loaded(buf) then
+      enable_for_buffer(buf)
+    end
+  end
+end
+
+local function register_textobjects()
+  local textobjects = {
+    { "af", "function", false, "Treesitter around function" },
+    { "if", "function", true, "Treesitter inside function" },
+    { "ac", "class", false, "Treesitter around class/struct" },
+    { "ic", "class", true, "Treesitter inside class/struct" },
+    { "aa", "param", false, "Treesitter around parameter/argument" },
+    { "ia", "param", true, "Treesitter inside parameter/argument" },
+  }
+  for _, item in ipairs(textobjects) do
+    local lhs, kind, inner, desc = item[1], item[2], item[3], item[4]
+    vim.keymap.set({ "o", "x" }, lhs, function()
+      select_textobject(kind, inner)
+    end, { desc = desc, silent = true })
   end
 end
 
@@ -336,12 +568,11 @@ function M.setup()
     M.node_decremental()
   end, { desc = "Treesitter shrink selection", silent = true })
 
+  -- Structural AST textobjects (af/if, ac/ic, aa/ia)
+  register_textobjects()
+
   -- Enable immediately for any already-loaded file buffers
-  for _, buf in ipairs(vim.api.nvim_list_bufs()) do
-    if vim.api.nvim_buf_is_loaded(buf) then
-      enable_for_buffer(buf)
-    end
-  end
+  M.refresh_all()
 end
 
 return M
