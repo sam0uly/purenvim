@@ -365,6 +365,24 @@ local registry = {
   },
   { key = "uu", desc = "undo tree", group = "ui", run = call("charm.core.edit", "undo") },
   { key = "uy", desc = "yank relative path", group = "ui", run = call("charm.core.edit", "yank_path") },
+  {
+    key = "uP",
+    desc = "discord presence",
+    group = "ui",
+    run = call("charm.tools.presence", "toggle"),
+    state = function()
+      return state.get("presence.enabled") == true
+    end,
+  },
+  {
+    key = "uR",
+    desc = "presence privacy",
+    group = "ui",
+    run = call("charm.tools.presence", "toggle_privacy"),
+    state = function()
+      return state.get("presence.privacy") == true
+    end,
+  },
   { key = "uD", desc = "dashboard", group = "ui", run = call("charm.ui.dashboard", "open") },
   { key = "uS", desc = "settings dashboard", group = "ui", run = call("charm.ui.settings", "open") },
 
@@ -576,6 +594,39 @@ function M.setup()
       settings.open(o.args ~= "" and o.args or nil)
     end
   end, { nargs = "?" })
+  vim.api.nvim_create_user_command("CharmPresence", function(o)
+    local ok, presence = pcall(require, "charm.tools.presence")
+    if not ok or type(presence) ~= "table" then
+      return
+    end
+    local arg = vim.trim(o.args or "")
+    if arg == "toggle" then
+      presence.toggle()
+    elseif arg == "on" then
+      state.set("presence.enabled", true)
+      presence.connect()
+    elseif arg == "off" then
+      state.set("presence.enabled", false)
+      presence.disconnect()
+    elseif arg == "privacy" then
+      presence.toggle_privacy()
+    elseif arg == "reconnect" then
+      presence.reconnect()
+    else
+      local st = presence.status()
+      require("charm.ui.notify").push(st.summary or "Discord Presence", st.connected and "okay" or "info")
+    end
+  end, { nargs = "?" })
+  vim.api.nvim_create_user_command("CharmPresenceToggle", call("charm.tools.presence", "toggle"), {})
+  vim.api.nvim_create_user_command("CharmPresencePrivacy", call("charm.tools.presence", "toggle_privacy"), {})
+  vim.api.nvim_create_user_command("CharmPresenceStatus", function()
+    local ok, presence = pcall(require, "charm.tools.presence")
+    if ok and type(presence.status) == "function" then
+      local st = presence.status()
+      require("charm.ui.notify").push(st.summary or "Discord Presence", st.connected and "okay" or "info")
+    end
+  end, {})
+  vim.api.nvim_create_user_command("CharmPresenceReconnect", call("charm.tools.presence", "reconnect"), {})
 
   -- LazyVim-style Crush Which-Key dispatcher (owns Normal-mode <leader> with nowait)
   require("charm.ui.whichkey").setup(GROUPS, registry, { menu = M.menu })

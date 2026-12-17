@@ -40,6 +40,14 @@ local data = {
     relativenumber = true,
     cmdline_style = "flat",
   },
+  presence = {
+    enabled = true,
+    privacy = false,
+    show_repo = true,
+    show_line = false,
+    idle_timeout = 300,
+    client_id = nil,
+  },
 }
 
 local PERSISTED_KEYS = {
@@ -57,6 +65,11 @@ local PERSISTED_KEYS = {
   "ui.wrap",
   "ui.relativenumber",
   "ui.cmdline_style",
+  "presence.enabled",
+  "presence.privacy",
+  "presence.show_repo",
+  "presence.show_line",
+  "presence.idle_timeout",
 }
 
 local DEFAULTS = {
@@ -74,6 +87,11 @@ local DEFAULTS = {
   ["ui.wrap"] = false,
   ["ui.relativenumber"] = true,
   ["ui.cmdline_style"] = "flat",
+  ["presence.enabled"] = true,
+  ["presence.privacy"] = false,
+  ["presence.show_repo"] = true,
+  ["presence.show_line"] = false,
+  ["presence.idle_timeout"] = 300,
 }
 
 local subs = {}

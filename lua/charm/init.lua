@@ -45,6 +45,7 @@ function M.setup()
     "tools.crush",
     "tools.media",
     "tools.browser",
+    "tools.presence",
     "ui.dashboard",
   }
   for _, name in ipairs(order) do

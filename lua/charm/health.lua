@@ -41,6 +41,7 @@ local CORE_MODULES = {
   "tools.crush",
   "tools.media",
   "tools.browser",
+  "tools.presence",
 }
 
 local LSP_SERVERS = {

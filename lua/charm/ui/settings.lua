@@ -520,6 +520,82 @@ local function build_categories()
             end)
           end,
         },
+        {
+          label = "Discord Rich Presence",
+          desc = "native pure-Lua Discord IPC status broadcasting",
+          pill = function()
+            local on = state.get("presence.enabled") == true
+            if not on then
+              return "[OFF]", "CharmFaint"
+            end
+            local presence = safe_req("charm.tools.presence")
+            if presence and type(presence.status) == "function" then
+              local st = presence.status()
+              if st.connected and st.username and st.username ~= "" then
+                return "[ON · " .. st.username .. "]", "CharmSuccess"
+              end
+            end
+            return "[ON]", "CharmSuccess"
+          end,
+          run = function()
+            local presence = safe_req("charm.tools.presence")
+            if presence and type(presence.toggle) == "function" then
+              presence.toggle()
+            else
+              local val = state.toggle("presence.enabled")
+              notify(val and "Discord presence ON" or "Discord presence OFF", "info")
+            end
+          end,
+        },
+        {
+          label = "Presence Privacy Mode",
+          desc = "hide filenames, workspace, branch & repo button",
+          pill = function()
+            local on = state.get("presence.privacy") == true
+            return on and "[ON]" or "[OFF]", on and "CharmSuccess" or "CharmFaint"
+          end,
+          run = function()
+            local presence = safe_req("charm.tools.presence")
+            if presence and type(presence.toggle_privacy) == "function" then
+              presence.toggle_privacy()
+            else
+              local val = state.toggle("presence.privacy")
+              notify(val and "Presence privacy ON" or "Presence privacy OFF", "info")
+            end
+          end,
+        },
+        {
+          label = "Presence Repo Button",
+          desc = "attach clickable View Repository button from git origin",
+          pill = function()
+            local on = state.get("presence.show_repo") == true
+            return on and "[ON]" or "[OFF]", on and "CharmSuccess" or "CharmFaint"
+          end,
+          run = function()
+            local val = state.toggle("presence.show_repo")
+            local presence = safe_req("charm.tools.presence")
+            if presence and type(presence.update) == "function" then
+              presence.update(true)
+            end
+            notify(val and "Presence repo button ON" or "Presence repo button OFF", "info")
+          end,
+        },
+        {
+          label = "Presence Cursor Position",
+          desc = "show live line and column numbers in activity details",
+          pill = function()
+            local on = state.get("presence.show_line") == true
+            return on and "[ON]" or "[OFF]", on and "CharmSuccess" or "CharmFaint"
+          end,
+          run = function()
+            local val = state.toggle("presence.show_line")
+            local presence = safe_req("charm.tools.presence")
+            if presence and type(presence.update) == "function" then
+              presence.update(true)
+            end
+            notify(val and "Presence cursor position ON" or "Presence cursor position OFF", "info")
+          end,
+        },
       },
     },
     {
