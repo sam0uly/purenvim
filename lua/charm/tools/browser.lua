@@ -218,7 +218,7 @@ local function normalize_url(raw)
       return "https://" .. s
     end
   end
-  return "https://duckduckgo.com/?q=" .. url_encode(s)
+  return "https://www.google.com/search?q=" .. url_encode(s)
 end
 
 -- Browser session state
@@ -285,95 +285,33 @@ local function ensure_double_buffer_ids()
 end
 
 local function compute_viewport()
-  local win_w = valid_win() and vim.api.nvim_win_get_width(state.win) or math.max(60, vim.o.columns)
-  local win_h = valid_win() and vim.api.nvim_win_get_height(state.win) or math.max(20, vim.o.lines - 3)
+  local win_w = valid_win() and vim.api.nvim_win_get_width(state.win) or math.max(50, math.floor(vim.o.columns * 0.5))
+  local win_h = valid_win() and vim.api.nvim_win_get_height(state.win) or math.max(16, vim.o.lines - 2)
   local cols = math.max(20, win_w)
-  local rows = math.max(6, win_h - 3)
+  local rows = math.max(6, win_h)
   local vw = math.max(320, math.min(MAX_VIEWPORT_W, cols * CELL_PX_W))
   local vh = math.max(240, math.min(MAX_VIEWPORT_H, rows * CELL_PX_H))
   return cols, rows, vw, vh
 end
 
-local HINTS_NORMAL = {
-  { "i", "type" },
-  { "o/g//", "url/search" },
-  { "h", "home" },
-  { "l", "links" },
-  { "H/L", "back/fwd" },
-  { "j/k", "scroll" },
-  { "r", "reload" },
-  { "d", "dark" },
-  { "q", "close" },
-}
-
-local HINTS_TYPING = {
-  { "TYPE", "direct to page" },
-  { "Enter/Tab/BS/Arrows", "forwarded live" },
-  { "Esc", "exit typing" },
-}
-
 local function render_chrome(status_msg)
   if not valid_buf() then
     return
   end
-  local win_w = valid_win() and vim.api.nvim_win_get_width(state.win) or 80
-  local rows = state.grid_rows
-  if rows <= 0 then
-    local _, r = compute_viewport()
-    rows = r
-  end
-
   vim.api.nvim_buf_clear_namespace(state.buf, ns_chrome, 0, -1)
-
-  -- Line 0: Crush address bar ` Browser ╱╱╱ <url>` + loading/typing badge
-  local prefix = state.typing and "[TYPING] " or (state.loading and "⋯ " or "● ")
-  local right_url = prefix .. tostring(state.url or "")
-  local max_url = math.max(16, win_w - 16)
-  if util.display_width(right_url) > max_url then
-    right_url = util.truncate(right_url, max_url)
-  end
-  local title_chunks = float.title("Browser", win_w, right_url)
-  float.render_line_chunks(state.buf, ns_chrome, 0, title_chunks, { priority = 120 })
-
-  -- Line 1: Home button + Page title + viewport dimensions + dark/light + live indicator
-  local page_title = state.title ~= "" and state.title or (state.loading and "Loading…" or "New Tab")
-  local mode_badge = state.typing and "TYPING (Esc to exit)" or "LIVE"
-  local meta = string.format("%s · %d×%d · %s", mode_badge, state.vw, state.vh, state.dark and "dark" or "light")
-  local max_title = math.max(10, win_w - util.display_width(meta) - 16)
-  if util.display_width(page_title) > max_title then
-    page_title = util.truncate(page_title, max_title)
-  end
-  local sub_chunks = {
-    { " ", "Normal" },
-    { "[⌂ Home]", "CharmKey" },
-    { " ", "Normal" },
-    { page_title, "CharmFile" },
-    { " · ", "CharmFaint" },
-    { meta, state.typing and "DiagnosticWarn" or "CharmDim" },
-  }
-  float.render_line_chunks(state.buf, ns_chrome, 1, sub_chunks, { priority = 120 })
-
-  -- Optional status overlay when no Kitty frame has arrived yet
   if not (kitty.supported() and state.active_img_hl ~= nil) then
-    local mid = 2 + math.floor(rows / 2)
+    local rows = state.grid_rows > 0 and state.grid_rows or select(2, compute_viewport())
+    local mid = math.min(math.max(0, math.floor(rows / 2)), math.max(0, vim.api.nvim_buf_line_count(state.buf) - 1))
     local msg = status_msg
-      or (state.loading and "⋯ Streaming live Chromium headless viewport…"
+      or (state.loading and "⋯ Loading…"
         or (not kitty.supported()
-            and ("Kitty graphics protocol unavailable in this terminal (PNG: " .. tostring(state.last_png or "none") .. ")")
+            and ("Kitty graphics protocol unavailable (PNG: " .. tostring(state.last_png or "none") .. ")")
           or "Press 'o' to open a URL"))
-    vim.api.nvim_buf_set_extmark(state.buf, ns_chrome, mid, 0, {
+    pcall(vim.api.nvim_buf_set_extmark, state.buf, ns_chrome, mid, 0, {
       virt_text = { { "  " .. msg, "CharmDim" } },
       virt_text_pos = "overlay",
       priority = 120,
     })
-  end
-
-  -- Last line: Crush hints
-  local hint_line = 2 + rows
-  local line_count = vim.api.nvim_buf_line_count(state.buf)
-  if hint_line < line_count then
-    local hints = state.typing and HINTS_TYPING or HINTS_NORMAL
-    float.render_line_chunks(state.buf, ns_chrome, hint_line, float.hints(hints, win_w), { priority = 120 })
   end
 end
 
@@ -384,7 +322,7 @@ local function ensure_grid_buffer(cols, rows, show_kitty)
   local need_rewrite = (state.grid_cols ~= cols)
     or (state.grid_rows ~= rows)
     or (state.grid_rendered ~= show_kitty)
-    or (vim.api.nvim_buf_line_count(state.buf) ~= rows + 3)
+    or (vim.api.nvim_buf_line_count(state.buf) ~= rows)
 
   if not need_rewrite then
     return state.grid_lines_cache
@@ -398,16 +336,9 @@ local function ensure_grid_buffer(cols, rows, show_kitty)
   state.grid_lines_cache = grid
 
   local lines = {}
-  lines[1] = ""
-  lines[2] = ""
   for r = 1, rows do
-    if grid and grid[r] then
-      lines[2 + r] = grid[r]
-    else
-      lines[2 + r] = ""
-    end
+    lines[r] = (grid and grid[r]) or ""
   end
-  lines[2 + rows + 1] = ""
 
   vim.bo[state.buf].modifiable = true
   vim.api.nvim_buf_set_lines(state.buf, 0, -1, false, lines)
@@ -420,9 +351,9 @@ local function swap_frame_extmarks(hl, grid)
   if not valid_buf() or not hl or not grid then
     return
   end
-  vim.api.nvim_buf_clear_namespace(state.buf, ns, 2, 2 + #grid)
+  vim.api.nvim_buf_clear_namespace(state.buf, ns, 0, -1)
   for r = 1, #grid do
-    vim.api.nvim_buf_set_extmark(state.buf, ns, 1 + r, 0, {
+    vim.api.nvim_buf_set_extmark(state.buf, ns, r - 1, 0, {
       end_col = #grid[r],
       hl_group = hl,
       priority = 110,
@@ -780,8 +711,7 @@ local function open_links_picker()
   end, false)
 end
 
--- Convert Neovim mouse position (visual wincol/winrow, NOT byte column) to viewport pixel (px, py).
--- Viewport starts at winrow = 3 (after line 0 address bar & line 1 title bar) and ends at winrow = 2 + grid_rows.
+-- Convert Neovim mouse position (visual wincol/winrow) to full-pane viewport pixel (px, py).
 local function mouse_to_px(pos)
   pos = pos or vim.fn.getmousepos()
   if not pos or pos.winid ~= state.win then
@@ -792,11 +722,11 @@ local function mouse_to_px(pos)
   if state.grid_rows <= 0 or state.grid_cols <= 0 then
     return nil, nil, pos
   end
-  if winrow < 3 or winrow > 2 + state.grid_rows or wincol < 1 or wincol > state.grid_cols then
+  if winrow < 1 or winrow > state.grid_rows or wincol < 1 or wincol > state.grid_cols then
     return nil, nil, pos
   end
   local px = math.floor(((wincol - 1) / math.max(1, state.grid_cols)) * state.vw)
-  local py = math.floor(((winrow - 3) / math.max(1, state.grid_rows)) * state.vh)
+  local py = math.floor(((winrow - 1) / math.max(1, state.grid_rows)) * state.vh)
   return px, py, pos
 end
 
@@ -815,16 +745,6 @@ end
 
 local function handle_mouse_down(button)
   local pos = vim.fn.getmousepos()
-  if pos and pos.winid == state.win and button == "left" then
-    if pos.winrow == 1 then
-      prompt_url()
-      return
-    end
-    if pos.winrow == 2 and (pos.wincol or 0) >= 2 and (pos.wincol or 0) <= 10 then
-      go_home()
-      return
-    end
-  end
   local px, py = mouse_to_px(pos)
   if not px then
     return
@@ -1124,6 +1044,16 @@ local function configure_window(win)
   vim.wo[win].foldcolumn = "0"
   vim.wo[win].list = false
   vim.wo[win].spell = false
+  vim.wo[win].winbar = ""
+end
+
+local function open_right_pane(buf)
+  local width = math.max(46, math.floor(vim.o.columns * 0.48))
+  vim.cmd("botright " .. tostring(width) .. "vsplit")
+  local win = vim.api.nvim_get_current_win()
+  vim.api.nvim_win_set_buf(win, buf)
+  configure_window(win)
+  return win
 end
 
 local function ensure_buffer()
@@ -1131,14 +1061,13 @@ local function ensure_buffer()
     if valid_win() then
       vim.api.nvim_set_current_win(state.win)
     else
-      vim.api.nvim_set_current_buf(state.buf)
-      state.win = vim.api.nvim_get_current_win()
+      state.win = open_right_pane(state.buf)
     end
     configure_window(state.win)
     return state.buf
   end
 
-  local buf = vim.api.nvim_create_buf(true, true)
+  local buf = vim.api.nvim_create_buf(false, true)
   vim.bo[buf].buftype = "nofile"
   vim.bo[buf].bufhidden = "hide"
   vim.bo[buf].swapfile = false
@@ -1146,9 +1075,7 @@ local function ensure_buffer()
   vim.bo[buf].modifiable = false
   pcall(vim.api.nvim_buf_set_name, buf, "charm://browser")
 
-  vim.api.nvim_set_current_buf(buf)
-  local win = vim.api.nvim_get_current_win()
-  configure_window(win)
+  local win = open_right_pane(buf)
 
   state.buf = buf
   state.win = win

@@ -259,7 +259,7 @@
       <p class="brand-sub">Live Chromium viewport inside Neovim · CharmTone Panther</p>
     </header>
 
-    <form id="search-form" class="search-form" action="https://duckduckgo.com/" method="GET">
+    <form id="search-form" class="search-form" action="https://www.google.com/search" method="GET">
       <span class="search-icon" aria-hidden="true">⌕</span>
       <input
         id="search-input"
@@ -386,9 +386,9 @@
             return;
           }
         }
-        // Plain search query: navigate to DuckDuckGo with proper URL encoding
+        // Plain search query: navigate to Google with proper URL encoding
         e.preventDefault();
-        window.location.href = "https://duckduckgo.com/?q=" + encodeURIComponent(raw);
+        window.location.href = "https://www.google.com/search?q=" + encodeURIComponent(raw);
       });
     })();
   </script>
