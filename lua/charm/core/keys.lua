@@ -214,6 +214,11 @@ local registry = {
   { key = "gS", desc = "stage hunk", group = "git", run = call("charm.tools.git", "stage_hunk") },
   { key = "gr", desc = "reset hunk", group = "git", run = call("charm.tools.git", "reset_hunk") },
   { key = "gb", desc = "blame line", group = "git", run = call("charm.tools.git", "blame_line") },
+  { key = "gh", desc = "github dashboard", group = "git", run = call("charm.tools.github", "open") },
+  { key = "gP", desc = "github pull requests", group = "git", run = call("charm.tools.github", "prs") },
+  { key = "gI", desc = "github issues", group = "git", run = call("charm.tools.github", "issues") },
+  { key = "gC", desc = "github CI actions", group = "git", run = call("charm.tools.github", "ci") },
+  { key = "gD", desc = "github discussions", group = "git", run = call("charm.tools.github", "discussions") },
 
   -- Terminal
   { key = "tt", desc = "toggle floating terminal", group = "term", run = call("charm.tools.terminal", "toggle_float") },
@@ -556,6 +561,12 @@ function M.setup()
   vim.api.nvim_create_user_command("CharmHelp", call("charm.ui.help", "open"), {})
   vim.api.nvim_create_user_command("CharmExplorer", call("charm.ui.explorer", "toggle"), {})
   vim.api.nvim_create_user_command("CharmForge", call("charm.tools.forge", "open"), {})
+  vim.api.nvim_create_user_command("CharmGitHub", function(o)
+    local ok, gh = pcall(require, "charm.tools.github")
+    if ok and type(gh.open) == "function" then
+      gh.open(o.args ~= "" and o.args or nil)
+    end
+  end, { nargs = "?" })
   vim.api.nvim_create_user_command("CharmGlow", function(o)
     if o.args == "stash" then
       call("charm.tools.glow", "stash")()

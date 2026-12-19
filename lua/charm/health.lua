@@ -36,6 +36,8 @@ local CORE_MODULES = {
   "lang.runner",
   "tools.git",
   "tools.forge",
+  "tools.gh_api",
+  "tools.github",
   "tools.glow",
   "tools.terminal",
   "tools.crush",

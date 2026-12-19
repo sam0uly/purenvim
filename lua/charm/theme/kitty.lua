@@ -548,6 +548,33 @@ function M.get(svg_name, on_ready)
   return nil
 end
 
+function M.get_png(key, png_path, on_ready)
+  if not M.supported() or type(key) ~= "string" or key == "" then
+    return nil
+  end
+  local existing = transmitted[key]
+  if existing then
+    local hl, hl_sel = ensure_hl(existing.id)
+    existing.hl = hl
+    existing.hl_sel = hl_sel
+    return { text = PLACEHOLDER, hl = hl, hl_sel = hl_sel, width = 2 }
+  end
+  if type(png_path) ~= "string" or not png_ready(png_path) then
+    return nil
+  end
+  local entry = transmit(key, png_path)
+  if not entry then
+    return nil
+  end
+  schedule_redraw()
+  if on_ready then
+    vim.schedule(function()
+      pcall(on_ready, key)
+    end)
+  end
+  return { text = PLACEHOLDER, hl = entry.hl, hl_sel = entry.hl_sel, width = 2 }
+end
+
 function M.pretransmit_all()
   -- Transmit only the tiny core fallback set up front; all other icons transmit
   -- individually on-demand via inline t=d so we never overflow the terminal APC/PTY buffer.

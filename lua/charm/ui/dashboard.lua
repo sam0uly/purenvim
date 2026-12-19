@@ -75,6 +75,7 @@ local function actions()
     { section = "go", label = "projects", key = "p", run = safe_call("charm.ui.picker", "projects") },
     { section = "go", label = "file tree", key = "e", run = safe_call("charm.ui.explorer", "toggle") },
     { section = "go", label = "git", key = "G", run = safe_call("charm.tools.forge", "open") },
+    { section = "go", label = "github", key = "H", run = safe_call("charm.tools.github", "open") },
     { section = "go", label = "glow stash", key = "M", run = safe_call("charm.tools.glow", "stash") },
     { section = "go", label = "crush panel", key = "c", run = safe_call("charm.tools.crush", "toggle") },
     { section = "go", label = "settings", key = "S", run = safe_call("charm.ui.settings", "open") },
