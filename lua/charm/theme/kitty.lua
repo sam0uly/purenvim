@@ -66,6 +66,10 @@ local function b64(data)
   return table.concat(out)
 end
 
+local function transmit_seq(id, cols, rows, png_path)
+  return string.format("\27_Ga=T,f=100,t=f,U=1,i=%d,c=%d,r=%d,q=2;%s\27\\", id, cols, rows, b64(png_path))
+end
+
 local cached_repo_dir = nil
 local cached_png_dir = nil
 local cached_png_dirs = nil
@@ -227,15 +231,7 @@ function M.transmit_png(id, png_path, cols, rows)
   local hl = ensure_dyn_hl(id)
   dyn_meta[id] = { png_path = png_path, cols = cols, rows = rows }
   if M.supported() and type(png_path) == "string" and png_path ~= "" then
-    local payload = b64(png_path)
-    local seq = string.format(
-      "\27_Ga=T,f=100,t=f,U=1,i=%d,c=%d,r=%d,q=2;%s\27\\",
-      id,
-      cols,
-      rows,
-      payload
-    )
-    ui_send(seq)
+    ui_send(transmit_seq(id, cols, rows, png_path))
   end
   return hl
 end
@@ -396,7 +392,7 @@ local function schedule_redraw()
   if not redraw_timer then
     vim.schedule(function()
       pcall(vim.cmd.redrawtabline)
-      pcall(vim.cmd, "redraw!")
+      pcall(vim.cmd, "redraw")
     end)
     return
   end
@@ -410,7 +406,7 @@ local function schedule_redraw()
     end
     vim.schedule(function()
       pcall(vim.cmd.redrawtabline)
-      pcall(vim.cmd, "redraw!")
+      pcall(vim.cmd, "redraw")
     end)
   end)
 end
@@ -421,10 +417,7 @@ local function transmit(svg_name, png_path)
   end
   local id = alloc_id(svg_name)
   local hl, hl_sel = ensure_hl(id)
-  -- Use compact t=f (~110 bytes) so individual icon transmissions never hit PTY/APC limits
-  local payload = b64(png_path)
-  local seq = string.format("\27_Ga=T,f=100,t=f,U=1,i=%d,c=2,r=1,q=2;%s\27\\", id, payload)
-  ui_send(seq)
+  ui_send(transmit_seq(id, 2, 1, png_path))
   local entry = { id = id, hl = hl, hl_sel = hl_sel, png_path = png_path }
   transmitted[svg_name] = entry
   return entry
@@ -452,11 +445,11 @@ local function convert_async(svg_name, svg_path, png_path, on_ready)
   local tmp_path = png_path .. ".tmp." .. tostring(vim.fn.getpid())
   local cmd
   if conv == "rsvg-convert" then
-    cmd = { "rsvg-convert", "-w", "26", "-h", "26", svg_path, "-o", tmp_path }
+    cmd = { "rsvg-convert", "-w", "28", "-h", "28", svg_path, "-o", tmp_path }
   else
     cmd = {
       "magick", "-background", "none", "-density", "256",
-      svg_path, "-resize", "26x26",
+      svg_path, "-resize", "28x28",
       "-gravity", "center", "-extent", "38x30",
       "-depth", "8", "PNG32:" .. tmp_path,
     }
@@ -636,7 +629,6 @@ end
 
 local retransmit_timer = nil
 local last_retransmit_ms = 0
-local last_activity_ms = 0
 
 function M.retransmit_active(force_mode_redraw)
   if not M.supported() then
@@ -646,22 +638,14 @@ function M.retransmit_active(force_mode_redraw)
   for _, entry in pairs(transmitted) do
     if entry.png_path and png_ready(entry.png_path) then
       ensure_hl(entry.id)
-      local seq = string.format("\27_Ga=T,f=100,t=f,U=1,i=%d,c=2,r=1,q=2;%s\27\\", entry.id, b64(entry.png_path))
-      ui_send(seq)
+      ui_send(transmit_seq(entry.id, 2, 1, entry.png_path))
       sent = true
     end
   end
   for id, meta in pairs(dyn_meta) do
     if meta.png_path and vim.fn.filereadable(meta.png_path) == 1 then
       ensure_dyn_hl(id)
-      local seq = string.format(
-        "\27_Ga=T,f=100,t=f,U=1,i=%d,c=%d,r=%d,q=2;%s\27\\",
-        id,
-        meta.cols,
-        meta.rows,
-        b64(meta.png_path)
-      )
-      ui_send(seq)
+      ui_send(transmit_seq(id, meta.cols, meta.rows, meta.png_path))
       sent = true
     end
   end
@@ -671,7 +655,7 @@ function M.retransmit_active(force_mode_redraw)
       vim.schedule(function()
         pcall(vim.cmd, "mode")
         pcall(vim.cmd.redrawtabline)
-        pcall(vim.cmd, "redraw!")
+        pcall(vim.cmd, "redraw")
       end)
     else
       schedule_redraw()
@@ -712,199 +696,25 @@ local function schedule_retransmit(force_mode_redraw)
   end)
 end
 
-local PROBE_ID = 99999
-local probe_uploaded = false
-local last_probe_ms = 0
-
-local function upload_probe()
-  if not M.supported() then
-    return
-  end
-  -- 1x1 transparent RGBA pixel (never displayed; used solely to detect terminal graphics resets without blinking)
-  ui_send(string.format("\27_Ga=t,f=32,s=1,v=1,i=%d,q=2;AAAAAA==\27\\", PROBE_ID))
-  probe_uploaded = true
-end
-
-local function probe_terminal_graphics()
-  if not M.supported() then
-    return
-  end
-  if next(transmitted) == nil and next(dyn_meta) == nil then
-    return
-  end
-  local now = vim.uv.now()
-  if now - last_probe_ms < 400 then
-    return
-  end
-  last_probe_ms = now
-  if not probe_uploaded then
-    upload_probe()
-    return
-  end
-  -- q=1: completely silent on OK (zero blink, zero re-upload!), only replies ENOENT if images were cleared
-  ui_send(string.format("\27_Ga=p,U=1,i=%d,p=1,c=1,r=1,q=1\27\\", PROBE_ID))
-end
-
-local function on_return_activity()
-  if not M.supported() then
-    return
-  end
-  local now = vim.uv.now()
-  local idle_gap = now - last_activity_ms
-  last_activity_ms = now
-  if idle_gap >= 1000 then
-    probe_terminal_graphics()
-  end
-end
-
 local group = vim.api.nvim_create_augroup("charm_kitty_graphics", { clear = true })
 
 vim.api.nvim_create_autocmd("UIEnter", {
   group = group,
   callback = function()
-    upload_probe()
     M.pretransmit_all()
   end,
 })
 
 if util.has_ui() then
-  upload_probe()
   M.pretransmit_all()
 end
-
-vim.api.nvim_create_autocmd("TermResponse", {
-  group = group,
-  callback = function(ev)
-    local seq = ev and ev.data and ev.data.sequence or ""
-    if type(seq) == "string" and seq:find("i=" .. tostring(PROBE_ID), 1, true) and seq:find("ENOENT", 1, true) then
-      upload_probe()
-      schedule_retransmit(true)
-    end
-  end,
-})
 
 vim.api.nvim_create_autocmd({ "FocusGained", "VimResume", "VimResized" }, {
   group = group,
   callback = function()
-    -- On explicit focus/resume, retransmit directly (also handles multiplexers that swallow TermResponse)
-    upload_probe()
     schedule_retransmit(true)
   end,
 })
-
-vim.api.nvim_create_autocmd({ "CursorMoved", "WinEnter", "BufEnter", "TabEnter" }, {
-  group = group,
-  callback = on_return_activity,
-})
-
--- Exact multiplexer visibility-transition watcher (tuios / tmux):
--- Polls async every 600ms; does NOTHING while visible (zero blink!) and fires
--- a single one-shot retransmit the instant the user switches back from another
--- workspace, window, or session.
-local mux_watcher_started = false
-local function start_mux_probe()
-  if mux_watcher_started or not M.supported() then
-    return
-  end
-  local in_tuios = (vim.env.TUIOS_ENV and vim.env.TUIOS_ENV ~= "") and vim.fn.executable("tuios") == 1
-  local in_tmux = (vim.env.TMUX and vim.env.TMUX ~= "") and vim.fn.executable("tmux") == 1
-  if not in_tuios and not in_tmux then
-    return
-  end
-  mux_watcher_started = true
-
-  local was_visible = true
-  local busy = false
-  local t = vim.uv.new_timer()
-  if not t then
-    return
-  end
-
-  local function on_visibility(visible)
-    if visible and not was_visible then
-      was_visible = true
-      if next(transmitted) ~= nil or next(dyn_meta) ~= nil then
-        upload_probe()
-        schedule_retransmit(true)
-      end
-    elseif not visible then
-      was_visible = false
-    end
-  end
-
-  t:start(400, 400, function()
-    if busy then
-      return
-    end
-    vim.schedule(function()
-      if busy or not M.supported() then
-        return
-      end
-      busy = true
-      if in_tuios then
-        vim.system({ "tuios", "whoami", "--json" }, { text = true }, function(res)
-          vim.schedule(function()
-            busy = false
-            if res.code ~= 0 or not res.stdout or res.stdout == "" then
-              return
-            end
-            local ok_j, data = pcall(vim.json.decode, res.stdout)
-            if not ok_j or type(data) ~= "table" then
-              return
-            end
-            local same_ws = (data.workspace ~= nil and data.workspace == data.current_workspace)
-            local focused = (data.focused_window_id == nil) or (data.focused_window_id == data.window_id)
-            local session_active = false
-            if type(data.clients) == "table" and data.session then
-              for _, c in ipairs(data.clients) do
-                if type(c) == "table" and c.session == data.session then
-                  session_active = true
-                  break
-                end
-              end
-            else
-              session_active = true
-            end
-            on_visibility(same_ws and session_active and focused)
-          end)
-        end)
-      elseif in_tmux then
-        local args = { "tmux", "display-message" }
-        if vim.env.TMUX_PANE and vim.env.TMUX_PANE ~= "" then
-          args[#args + 1] = "-t"
-          args[#args + 1] = vim.env.TMUX_PANE
-        end
-        args[#args + 1] = "-p"
-        args[#args + 1] = "#{window_active}:#{session_attached}"
-        vim.system(args, { text = true }, function(res)
-          vim.schedule(function()
-            busy = false
-            if res.code ~= 0 or not res.stdout then
-              return
-            end
-            local trimmed = vim.trim(res.stdout)
-            on_visibility(trimmed == "1:1")
-          end)
-        end)
-      else
-        busy = false
-      end
-    end)
-  end)
-end
-
-vim.api.nvim_create_autocmd("UIEnter", {
-  group = group,
-  callback = start_mux_probe,
-})
-if util.has_ui() then
-  start_mux_probe()
-end
-
-vim.keymap.set("n", "<C-l>", function()
-  M.retransmit_active(true)
-  vim.cmd("nohlsearch")
-end, { silent = true, desc = "redraw screen and kitty graphics" })
 
 vim.api.nvim_create_user_command("CharmRedrawIcons", function()
   M.retransmit_active(true)
