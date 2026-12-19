@@ -801,6 +801,7 @@ local function update_inline_blame(buf)
     pcall(vim.api.nvim_buf_set_extmark, buf, blame_ns, lnum - 1, 0, {
       virt_text = chunks,
       virt_text_pos = "eol",
+      hl_mode = "combine",
       priority = 5,
     })
   end)
