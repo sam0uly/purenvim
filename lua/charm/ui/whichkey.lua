@@ -569,6 +569,21 @@ function M.trigger_prefix(prefix_key)
   local count = vim.v.count
   local count_str = count > 0 and tostring(count) or ""
 
+  -- Never open the global prefix modal inside floats or special buffers
+  local ok_l, layout = pcall(require, "charm.core.layout")
+  if vim.bo.buftype ~= "" or (ok_l and type(layout.is_float_win) == "function" and layout.is_float_win(0)) then
+    local ok, ch = pcall(vim.fn.getcharstr)
+    if not ok or not ch or ch == "" or ch == "\27" or ch == "\3" then
+      return
+    end
+    local lhs = prefix_key .. ch
+    if invoke_mapping(lhs, count_str) then
+      return
+    end
+    vim.api.nvim_feedkeys(count_str .. spec.raw .. ch, "n", false)
+    return
+  end
+
   local shown = false
   local ch
   while true do

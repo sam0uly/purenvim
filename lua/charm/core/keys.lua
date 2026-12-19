@@ -509,8 +509,18 @@ function M.setup()
   vim.keymap.set("n", "<C-Right>", "<cmd>vertical resize +2<CR>", { silent = true, desc = "increase window width" })
 
   -- Buffer navigation
-  vim.keymap.set("n", "<S-h>", call("charm.core.layout", "prev_buf"), { silent = true, desc = "prev buffer" })
-  vim.keymap.set("n", "<S-l>", call("charm.core.layout", "next_buf"), { silent = true, desc = "next buffer" })
+  vim.keymap.set("n", "<S-h>", function()
+    if require("charm.core.layout").is_float_win(0) then
+      return
+    end
+    require("charm.core.layout").prev_buf()
+  end, { silent = true, desc = "prev buffer" })
+  vim.keymap.set("n", "<S-l>", function()
+    if require("charm.core.layout").is_float_win(0) then
+      return
+    end
+    require("charm.core.layout").next_buf()
+  end, { silent = true, desc = "next buffer" })
   vim.keymap.set("n", "[b", call("charm.core.layout", "prev_buf"), { silent = true, desc = "prev buffer" })
   vim.keymap.set("n", "]b", call("charm.core.layout", "next_buf"), { silent = true, desc = "next buffer" })
 
