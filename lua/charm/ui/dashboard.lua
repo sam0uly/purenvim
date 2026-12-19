@@ -217,7 +217,7 @@ local function paint()
   end
   add("")
 
-  -- Live status pill line: project ·  branch +N -N · ● crush · theme label
+  -- Live status pill line: project ·  branch +N -N
   local project = vim.fn.fnamemodify(vim.fn.getcwd(), ":t")
   if project == "" then
     project = "neovim"
@@ -226,10 +226,8 @@ local function paint()
   local branch = git.branch or ""
   local added = git.added or 0
   local deleted = git.deleted or 0
-  local dot, dot_hl, c_label, c_hl = crush_status()
-  local theme_label = require("charm.theme.palette").current().label or "charmtone"
 
-  local function pill_parts(with_theme, with_diff, with_branch)
+  local function pill_parts(_, with_diff, with_branch)
     local parts = {
       { util.truncate(project, 16), "CharmPrimary" },
     }
@@ -248,13 +246,6 @@ local function paint()
           parts[#parts + 1] = { "-" .. deleted, "CharmGitDel" }
         end
       end
-    end
-    parts[#parts + 1] = { "  ·  ", "CharmSep" }
-    parts[#parts + 1] = { dot .. " ", dot_hl }
-    parts[#parts + 1] = { c_label, c_hl }
-    if with_theme then
-      parts[#parts + 1] = { "  ·  ", "CharmSep" }
-      parts[#parts + 1] = { theme_label, "CharmAccent" }
     end
     return parts
   end
