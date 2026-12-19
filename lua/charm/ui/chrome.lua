@@ -424,8 +424,27 @@ local function only_dashboard_visible()
   return true
 end
 
+local function explorer_width()
+  local exp_ok, exp = pcall(require, "charm.ui.explorer")
+  local exp_w = (exp_ok and type(exp.win_width) == "function") and exp.win_width() or 0
+  if exp_w == 0 then
+    for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+      if vim.api.nvim_win_is_valid(w) and not layout.is_float_win(w) then
+        local b = vim.api.nvim_win_get_buf(w)
+        if vim.bo[b].filetype == "charm_explorer" and vim.api.nvim_win_get_position(w)[2] == 0 then
+          exp_w = vim.api.nvim_win_get_width(w)
+          break
+        end
+      end
+    end
+  end
+  return exp_w
+end
+
 local function sync_tabline_visibility()
-  if is_zen() or only_dashboard_visible() then
+  local exp_w = explorer_width()
+  local listed = vim.fn.getbufinfo({ buflisted = 1 })
+  if is_zen() or only_dashboard_visible() or (exp_w == 0 and #listed <= 1) then
     if vim.o.showtabline ~= 0 then
       vim.o.showtabline = 0
     end
@@ -435,6 +454,8 @@ local function sync_tabline_visibility()
     end
   end
 end
+
+M.sync_tabline = sync_tabline_visibility
 
 function M.tabline()
   local ok, line = pcall(function()
