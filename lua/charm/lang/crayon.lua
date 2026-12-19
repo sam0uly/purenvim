@@ -4,6 +4,86 @@ local M = {}
 
 local ns = vim.api.nvim_create_namespace("charm_crayon")
 local group = vim.api.nvim_create_augroup("charm_crayon", { clear = true })
+local diff_hl_group_au = vim.api.nvim_create_augroup("charm_crayon_diff_hl", { clear = true })
+
+local DIFF_CACHE_MAX = 64
+local DIFF_PRIORITY = 165
+local diff_hl_cache = {}
+local diff_cache = {}
+local diff_cache_order = {}
+
+vim.api.nvim_create_autocmd("ColorScheme", {
+  group = diff_hl_group_au,
+  callback = function()
+    diff_hl_cache = {}
+  end,
+})
+
+local function get_diff_bg(diff_kind)
+  local candidates = diff_kind == "add"
+      and { "CharmDiffAdd", "CrayonDiffAdd", "DiffAdd" }
+    or { "CharmDiffDel", "CrayonDiffDel", "DiffDelete" }
+  for _, name in ipairs(candidates) do
+    local ok, hl = pcall(vim.api.nvim_get_hl, 0, { name = name, link = false })
+    if ok and type(hl) == "table" and hl.bg then
+      return hl.bg
+    end
+  end
+  return nil
+end
+
+local function diff_hl_group(base_hl, diff_kind)
+  if not base_hl or base_hl == "" then
+    return base_hl
+  end
+  if not diff_kind or diff_kind == "ctx" then
+    return base_hl
+  end
+  if diff_kind ~= "add" and diff_kind ~= "del" then
+    return base_hl
+  end
+  local prefix = diff_kind == "add" and "CrayonDiffAdd_" or "CrayonDiffDel_"
+  local name = prefix .. base_hl
+  if diff_hl_cache[name] then
+    return name
+  end
+  local ok_base, base = pcall(vim.api.nvim_get_hl, 0, { name = base_hl, link = false })
+  local bg = get_diff_bg(diff_kind)
+  local spec = {}
+  if ok_base and type(base) == "table" then
+    if base.fg then
+      spec.fg = base.fg
+    end
+    if base.bold then
+      spec.bold = true
+    end
+    if base.italic then
+      spec.italic = true
+    end
+    if base.underline then
+      spec.underline = true
+    end
+  end
+  if bg then
+    spec.bg = bg
+  end
+  pcall(vim.api.nvim_set_hl, 0, name, spec)
+  diff_hl_cache[name] = true
+  return name
+end
+
+local function cache_put_diff(key, spans_by_line)
+  if diff_cache[key] == nil then
+    if #diff_cache_order >= DIFF_CACHE_MAX then
+      local oldest = table.remove(diff_cache_order, 1)
+      if oldest ~= nil then
+        diff_cache[oldest] = nil
+      end
+    end
+    diff_cache_order[#diff_cache_order + 1] = key
+  end
+  diff_cache[key] = spans_by_line
+end
 
 local SKIP_FT = {
   charm_dash = true,
@@ -174,6 +254,42 @@ local function apply_response(resp)
   if not meta then
     return
   end
+  if meta.mode == "lines" then
+    if not is_active() or not resp.lang or resp.lang == "" or type(resp.lines) ~= "table" then
+      if meta.cb then
+        meta.cb(nil)
+      end
+      return
+    end
+    local by_line = {}
+    for i, spans in ipairs(resp.lines) do
+      if type(spans) == "table" and #spans > 0 then
+        local out = {}
+        for _, sp in ipairs(spans) do
+          local s = tonumber(sp[1]) or 0
+          local e = tonumber(sp[2]) or 0
+          local cls = sp[3]
+          if cls and cls ~= "" and cls ~= "Plain" and e > s then
+            out[#out + 1] = {
+              col = s,
+              end_col = e,
+              hl_group = "Crayon" .. cls,
+            }
+          end
+        end
+        if #out > 0 then
+          by_line[i - 1] = out
+        end
+      end
+    end
+    if meta.cache_key then
+      cache_put_diff(meta.cache_key, by_line)
+    end
+    if meta.cb then
+      meta.cb(by_line)
+    end
+    return
+  end
   local buf = meta.buf
   if not is_active() or not buf or not vim.api.nvim_buf_is_valid(buf) then
     return
@@ -283,9 +399,15 @@ local function ensure_job()
       handle_stdout(data)
     end,
     on_exit = function()
+      local pending = state.pending
       state.job = nil
       state.stdout_buf = ""
       state.pending = {}
+      for _, meta in pairs(pending) do
+        if meta.mode == "lines" and meta.cb then
+          pcall(meta.cb, nil)
+        end
+      end
     end,
   })
   if job and job > 0 then
@@ -306,11 +428,13 @@ function M.highlight_buf(buf, opts)
     return false
   end
 
+  local row_offset = opts.row_offset or 0
+  local end_row = opts.end_row or -1
   local lines
   if type(opts.lines) == "table" then
     lines = opts.lines
   else
-    lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+    lines = vim.api.nvim_buf_get_lines(buf, row_offset, end_row, false)
   end
   local src = table.concat(lines, "\n")
   if #src == 0 or #src > MAX_BYTES then
@@ -372,6 +496,195 @@ function M.highlight_preview(buf, opts)
     end
   end
   return M.highlight_buf(buf, opts)
+end
+
+function M.highlight_lines(filename, lines, cb)
+  if type(cb) ~= "function" then
+    return false
+  end
+  if not is_active() or type(lines) ~= "table" or #lines == 0 then
+    cb(nil)
+    return false
+  end
+  local fname = type(filename) == "string" and filename or ""
+  if fname == "" then
+    cb(nil)
+    return false
+  end
+  local content = table.concat(lines, "\n")
+  if #content == 0 or #content > MAX_BYTES then
+    cb(nil)
+    return false
+  end
+
+  local cache_key = fname .. "\0" .. content
+  local cached = diff_cache[cache_key]
+  if cached ~= nil then
+    cb(cached)
+    return true
+  end
+
+  local job = ensure_job()
+  if not job then
+    cb(nil)
+    return false
+  end
+
+  state.seq = state.seq + 1
+  local id = state.seq
+  state.pending[id] = {
+    mode = "lines",
+    cb = cb,
+    cache_key = cache_key,
+  }
+
+  local ok, payload = pcall(vim.json.encode, {
+    id = id,
+    name = fname,
+    ft = "",
+    src = content,
+  })
+  if not ok then
+    state.pending[id] = nil
+    cb(nil)
+    return false
+  end
+
+  local sent = vim.fn.chansend(job, payload .. "\n")
+  if sent <= 0 then
+    state.pending[id] = nil
+    state.job = nil
+    cb(nil)
+    return false
+  end
+  return true
+end
+
+function M.highlight_diff(filename, entries, cb)
+  if type(cb) ~= "function" then
+    return false
+  end
+  if not is_active() or type(entries) ~= "table" or #entries == 0 then
+    cb(nil)
+    return false
+  end
+  local fname = type(filename) == "string" and filename or ""
+  if fname == "" then
+    cb(nil)
+    return false
+  end
+
+  local req_entries = {}
+  local sig_parts = {}
+  for i, e in ipairs(entries) do
+    local kind = e.kind or "ctx"
+    local src = e.src or e.code or ""
+    local req = { kind = kind, src = src }
+    if e.reset then
+      req.reset = true
+    end
+    req_entries[i] = req
+    sig_parts[i] = kind .. "\1" .. src
+  end
+  local content = table.concat(sig_parts, "\n")
+  if #content == 0 or #content > MAX_BYTES then
+    cb(nil)
+    return false
+  end
+
+  local cache_key = "D\0" .. fname .. "\0" .. content
+  local cached = diff_cache[cache_key]
+  if cached ~= nil then
+    cb(cached)
+    return true
+  end
+
+  local job = ensure_job()
+  if not job then
+    cb(nil)
+    return false
+  end
+
+  state.seq = state.seq + 1
+  local id = state.seq
+  state.pending[id] = {
+    mode = "lines",
+    cb = cb,
+    cache_key = cache_key,
+  }
+
+  local ok, payload = pcall(vim.json.encode, {
+    id = id,
+    name = fname,
+    ft = "",
+    diff = req_entries,
+  })
+  if not ok then
+    state.pending[id] = nil
+    cb(nil)
+    return false
+  end
+
+  local sent = vim.fn.chansend(job, payload .. "\n")
+  if sent <= 0 then
+    state.pending[id] = nil
+    state.job = nil
+    cb(nil)
+    return false
+  end
+  return true
+end
+
+function M.apply_diff_highlights(buf, diff_ns, filename, entries, opts)
+  if not buf or not vim.api.nvim_buf_is_valid(buf) or not diff_ns then
+    return false
+  end
+  if type(entries) ~= "table" or #entries == 0 then
+    return false
+  end
+  if not is_active() then
+    return false
+  end
+  opts = opts or {}
+
+  return M.highlight_diff(filename, entries, function(by_line)
+    if not by_line or not vim.api.nvim_buf_is_valid(buf) then
+      return
+    end
+    if type(opts.guard) == "function" and not opts.guard() then
+      return
+    end
+    local line_count = vim.api.nvim_buf_line_count(buf)
+    local prio = opts.priority or DIFF_PRIORITY
+    for i = 1, #entries do
+      local spans = by_line[i - 1]
+      local entry = entries[i]
+      if spans and entry and entry.l0 ~= nil and entry.l0 >= 0 and entry.l0 < line_count then
+        local buf_line = vim.api.nvim_buf_get_lines(buf, entry.l0, entry.l0 + 1, false)[1] or ""
+        local line_len = #buf_line
+        local col_off = entry.col_offset or 0
+        if line_len > 0 then
+          for _, span in ipairs(spans) do
+            local s = col_off + (span.col or 0)
+            local e = col_off + (span.end_col or 0)
+            if s < 0 then
+              s = 0
+            end
+            if e > line_len then
+              e = line_len
+            end
+            if s < line_len and e > s and span.hl_group then
+              pcall(vim.api.nvim_buf_set_extmark, buf, diff_ns, entry.l0, s, {
+                end_col = e,
+                hl_group = diff_hl_group(span.hl_group, entry.kind),
+                priority = prio,
+              })
+            end
+          end
+        end
+      end
+    end
+  end)
 end
 
 local function schedule_highlight(buf)

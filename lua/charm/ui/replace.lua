@@ -12,6 +12,7 @@ local current = nil
 local left_ns = vim.api.nvim_create_namespace("charm_replace_left")
 local input_ns = vim.api.nvim_create_namespace("charm_replace_input")
 local preview_ns = vim.api.nvim_create_namespace("charm_replace_preview")
+local right_crayon_ns = vim.api.nvim_create_namespace("charm_replace_preview_crayon")
 
 local MAX_MATCHES = 2000
 local DEBOUNCE_MS = 80
@@ -1260,7 +1261,11 @@ function ReplaceUI:render_preview()
   vim.api.nvim_buf_set_lines(self.right_buf, 0, -1, false, buf_lines)
   vim.bo[self.right_buf].modifiable = false
 
+  self._preview_render_seq = (self._preview_render_seq or 0) + 1
+  local render_seq = self._preview_render_seq
+
   vim.api.nvim_buf_clear_namespace(self.right_buf, preview_ns, 0, -1)
+  vim.api.nvim_buf_clear_namespace(self.right_buf, right_crayon_ns, 0, -1)
 
   -- Line 0: Crush Title
   local right_badge = filename ~= "" and util.truncate(filename, math.max(10, math.floor(w * 0.55))) or ""
@@ -1282,6 +1287,7 @@ function ReplaceUI:render_preview()
       { priority = 90 }
     )
   else
+    local diff_entries = {}
     for i = 1, content_h do
       local dr = display_rows[self.preview_scroll + i]
       local row0 = 1 + i
@@ -1297,6 +1303,12 @@ function ReplaceUI:render_preview()
             hl_eol = true,
             priority = 90,
           })
+          diff_entries[#diff_entries + 1] = {
+            l0 = row0,
+            col_offset = 0,
+            code = dr.text or "",
+            kind = "del",
+          }
         elseif dr.kind == "add" then
           pcall(vim.api.nvim_buf_set_extmark, self.right_buf, preview_ns, row0, 0, {
             virt_text = {
@@ -1308,6 +1320,12 @@ function ReplaceUI:render_preview()
             hl_eol = true,
             priority = 90,
           })
+          diff_entries[#diff_entries + 1] = {
+            l0 = row0,
+            col_offset = 0,
+            code = dr.text or "",
+            kind = "add",
+          }
         elseif dr.kind == "skipped" then
           pcall(vim.api.nvim_buf_set_extmark, self.right_buf, preview_ns, row0, 0, {
             virt_text = {
@@ -1322,6 +1340,12 @@ function ReplaceUI:render_preview()
             virt_text_pos = "eol",
             priority = 80,
           })
+          diff_entries[#diff_entries + 1] = {
+            l0 = row0,
+            col_offset = 0,
+            code = dr.text or "",
+            kind = "ctx",
+          }
         else
           pcall(vim.api.nvim_buf_set_extmark, self.right_buf, preview_ns, row0, 0, {
             virt_text = {
@@ -1331,8 +1355,25 @@ function ReplaceUI:render_preview()
             virt_text_pos = "inline",
             priority = 70,
           })
+          diff_entries[#diff_entries + 1] = {
+            l0 = row0,
+            col_offset = 0,
+            code = dr.text or "",
+            kind = "ctx",
+          }
         end
       end
+    end
+
+    local target_path = m.fullpath or m.relpath or m.filename or ""
+    if target_path ~= "" and #diff_entries > 0 then
+      pcall(function()
+        require("charm.lang.crayon").apply_diff_highlights(self.right_buf, right_crayon_ns, target_path, diff_entries, {
+          guard = function()
+            return not self.closed and self._preview_render_seq == render_seq
+          end,
+        })
+      end)
     end
   end
 

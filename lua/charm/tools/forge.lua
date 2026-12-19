@@ -65,6 +65,7 @@ local RIGHT_HINTS = {
 
 local left_ns = vim.api.nvim_create_namespace("charm_forge_left")
 local right_ns = vim.api.nvim_create_namespace("charm_forge_right")
+local diff_crayon_ns = vim.api.nvim_create_namespace("charm_forge_diff_crayon")
 local resize_group = vim.api.nvim_create_augroup("charm_forge_resize", { clear = true })
 
 local ui = {
@@ -79,6 +80,7 @@ local ui = {
   scroll = 1,
   loading = false,
   preview_seq = 0,
+  right_render_seq = 0,
   preview_lines = { "  loading…" },
   preview_title = "Preview",
   preview_stats = "",
@@ -222,6 +224,31 @@ local function diff_line_hl(line)
   return nil
 end
 
+local function parse_diff_git_path(line)
+  if not line or line:sub(1, 11) ~= "diff --git " then
+    return nil
+  end
+  local bpath = line:match(" b/(.+)$")
+  if bpath and bpath ~= "" then
+    return bpath
+  end
+  return nil
+end
+
+local function parse_diff_plus_path(line)
+  if not line or line:sub(1, 4) ~= "+++ " then
+    return nil
+  end
+  local rest = line:sub(5)
+  if rest == "/dev/null" then
+    return nil
+  end
+  if rest:sub(1, 2) == "b/" then
+    return rest:sub(3)
+  end
+  return rest ~= "" and rest or nil
+end
+
 local function render_right()
   if not ui.right_buf or not vim.api.nvim_buf_is_valid(ui.right_buf) then
     return
@@ -229,6 +256,9 @@ local function render_right()
   if not ui.right_win or not vim.api.nvim_win_is_valid(ui.right_win) then
     return
   end
+
+  ui.right_render_seq = (ui.right_render_seq or 0) + 1
+  local render_seq = ui.right_render_seq
 
   local width = vim.api.nvim_win_get_width(ui.right_win)
   local height = vim.api.nvim_win_get_height(ui.right_win)
@@ -258,6 +288,7 @@ local function render_right()
   vim.bo[ui.right_buf].modifiable = false
 
   vim.api.nvim_buf_clear_namespace(ui.right_buf, right_ns, 0, -1)
+  vim.api.nvim_buf_clear_namespace(ui.right_buf, diff_crayon_ns, 0, -1)
 
   -- Real line 0: Crush title bar
   float.render_line_chunks(
@@ -268,12 +299,41 @@ local function render_right()
     { priority = 100 }
   )
 
+  -- Determine active diff file & hunk state prior to visible scroll window
+  local is_diff_tab = (ui.tab ~= "branches")
+  local active_file = (ui.tab == "status" and ui.preview_title and ui.preview_title ~= "Preview")
+      and ui.preview_title
+    or nil
+  local in_hunk = false
+  if is_diff_tab then
+    for idx = 1, ui.preview_scroll - 1 do
+      local pre = src[idx]
+      if pre then
+        local dp = parse_diff_git_path(pre)
+        if dp then
+          active_file = dp
+          in_hunk = false
+        else
+          local pp = parse_diff_plus_path(pre)
+          if pp then
+            active_file = pp
+          elseif pre:sub(1, 2) == "@@" then
+            in_hunk = true
+          end
+        end
+      end
+    end
+  end
+
   -- Real lines 2 .. height-3: diff syntax highlighting + optional scrollbar
   local visible_raw = {}
+  local diff_by_file = {}
+  local diff_file_order = {}
   for v = 1, vis_h do
     local row0 = 1 + v
     local raw = src[ui.preview_scroll + v - 1]
-    visible_raw[v] = raw and raw:gsub("\t", "  ") or ""
+    local clean = raw and raw:gsub("\t", "  ") or ""
+    visible_raw[v] = clean
     if raw then
       local hl = diff_line_hl(raw)
       if hl then
@@ -282,6 +342,45 @@ local function render_right()
           hl_eol = true,
           priority = 60,
         })
+      end
+      if is_diff_tab then
+        local dp = parse_diff_git_path(raw)
+        if dp then
+          active_file = dp
+          in_hunk = false
+        else
+          local pp = parse_diff_plus_path(raw)
+          if pp then
+            active_file = pp
+          elseif raw:sub(1, 2) == "@@" then
+            in_hunk = true
+          elseif in_hunk and active_file and active_file ~= "" then
+            local c1 = clean:sub(1, 1)
+            local c3 = clean:sub(1, 3)
+            local kind = nil
+            if c1 == "+" and c3 ~= "+++" then
+              kind = "add"
+            elseif c1 == "-" and c3 ~= "---" then
+              kind = "del"
+            elseif c1 == " " then
+              kind = "ctx"
+            end
+            if kind then
+              local list = diff_by_file[active_file]
+              if not list then
+                list = {}
+                diff_by_file[active_file] = list
+                diff_file_order[#diff_file_order + 1] = active_file
+              end
+              list[#list + 1] = {
+                l0 = row0,
+                col_offset = 2,
+                code = clean:sub(2),
+                kind = kind,
+              }
+            end
+          end
+        end
       end
     end
     if has_scrollbar then
@@ -295,17 +394,32 @@ local function render_right()
     end
   end
 
-  local preview_ft = (ui.tab == "branches") and "git" or "diff"
   pcall(function()
-    require("charm.lang.crayon").highlight_buf(ui.right_buf, {
-      ft = preview_ft,
-      name = ui.preview_title or "Preview",
-      lines = visible_raw,
-      row_offset = 2,
-      col_offset = 1,
-      end_row = 2 + vis_h,
-      keep_syntax = true,
-    })
+    local crayon = require("charm.lang.crayon")
+    if #diff_file_order > 0 then
+      crayon.clear_buf(ui.right_buf)
+      for _, file_path in ipairs(diff_file_order) do
+        local entries = diff_by_file[file_path]
+        if entries and #entries > 0 then
+          crayon.apply_diff_highlights(ui.right_buf, diff_crayon_ns, file_path, entries, {
+            guard = function()
+              return ui.right_render_seq == render_seq
+            end,
+          })
+        end
+      end
+    else
+      local preview_ft = (ui.tab == "branches") and "git" or "diff"
+      crayon.highlight_buf(ui.right_buf, {
+        ft = preview_ft,
+        name = ui.preview_title or "Preview",
+        lines = visible_raw,
+        row_offset = 2,
+        col_offset = 1,
+        end_row = 2 + vis_h,
+        keep_syntax = true,
+      })
+    end
   end)
 
   -- Real line height-1: Crush hints footer

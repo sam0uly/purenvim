@@ -499,15 +499,43 @@ function M.preview_hunk()
   })
 
   local pns = vim.api.nvim_create_namespace("charm_hunk_preview")
+  local hunk_crayon_ns = vim.api.nvim_create_namespace("charm_hunk_crayon")
+  local diff_entries = {}
   for i, l in ipairs(lines) do
     local first = l:sub(1, 1)
     if l:sub(1, 2) == "@@" then
       vim.api.nvim_buf_set_extmark(fbuf, pns, i - 1, 0, { line_hl_group = "diffLine" })
     elseif first == "+" then
       vim.api.nvim_buf_set_extmark(fbuf, pns, i - 1, 0, { line_hl_group = "DiffAdd" })
+      diff_entries[#diff_entries + 1] = {
+        l0 = i - 1,
+        col_offset = 1,
+        code = l:sub(2),
+        kind = "add",
+      }
     elseif first == "-" then
       vim.api.nvim_buf_set_extmark(fbuf, pns, i - 1, 0, { line_hl_group = "DiffDelete" })
+      diff_entries[#diff_entries + 1] = {
+        l0 = i - 1,
+        col_offset = 1,
+        code = l:sub(2),
+        kind = "del",
+      }
+    elseif first == " " then
+      diff_entries[#diff_entries + 1] = {
+        l0 = i - 1,
+        col_offset = 1,
+        code = l:sub(2),
+        kind = "ctx",
+      }
     end
+  end
+
+  local filename = vim.api.nvim_buf_get_name(buf)
+  if filename and filename ~= "" and #diff_entries > 0 then
+    pcall(function()
+      require("charm.lang.crayon").apply_diff_highlights(fbuf, hunk_crayon_ns, filename, diff_entries)
+    end)
   end
 
   local opts = { buffer = fbuf, nowait = true, silent = true }

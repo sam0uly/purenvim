@@ -339,34 +339,86 @@ function M.apply()
   hl("diffLine", { fg = s.info, bg = s.bg_alt })
   hl("diffIndexLine", { fg = s.fg_muted })
 
-  -- Crayon syntax & diff highlight groups (derived from active theme semantic palette)
-  hl("CrayonKeyword", { fg = s.keyword, bold = true })
-  hl("CrayonKeywordControl", { fg = s.keyword, bold = true })
-  hl("CrayonType", { fg = s.type })
-  hl("CrayonFunction", { fg = s.func })
-  hl("CrayonMethod", { fg = s.func })
-  hl("CrayonString", { fg = s.string })
-  hl("CrayonEscape", { fg = s.accent })
-  hl("CrayonNumber", { fg = s.number })
-  hl("CrayonConstant", { fg = s.constant })
-  hl("CrayonBoolean", { fg = s.keyword })
-  hl("CrayonKey", { fg = s.focus })
-  hl("CrayonTag", { fg = s.tag })
-  hl("CrayonComment", { fg = s.comment, italic = true })
-  hl("CrayonDoc", { fg = s.comment, italic = true })
-  hl("CrayonOperator", { fg = s.operator })
-  hl("CrayonPunct", { fg = s.punct })
-  hl("CrayonDirective", { fg = s.attention })
-  hl("CrayonPreproc", { fg = s.attention })
-  hl("CrayonAttribute", { fg = s.tag })
-  hl("CrayonBuiltin", { fg = s.accent })
-  hl("CrayonHeading", { fg = s.info, bold = true })
-  hl("CrayonMacro", { fg = s.attention })
-  hl("CrayonLabel", { fg = s.tag })
-  hl("CrayonRegex", { fg = s.string })
-  hl("CrayonProperty", { fg = s.focus })
+  -- Crayon syntax & diff highlight groups (aligned with twig/crayon CharmTone palette)
+  local syn
+  if s.name == "charmtone" then
+    syn = {
+      keyword = t.malibu,
+      type = t.guppy,
+      func = t.guac,
+      string = t.cumin,
+      escape = t.bok,
+      number = t.julep,
+      constant = t.bok,
+      boolean = t.malibu,
+      key = t.hazy,
+      tag = t.mauve,
+      comment = t.oyster,
+      doc = t.oyster,
+      operator = t.salmon,
+      punct = t.zest,
+      directive = t.malibu,
+      attribute = t.mauve,
+      builtin = t.guac,
+      heading = t.malibu,
+      macro = t.guac,
+      label = t.mauve,
+      regex = t.cumin,
+      property = t.hazy,
+    }
+  else
+    syn = {
+      keyword = s.keyword,
+      type = s.type,
+      func = s.func,
+      string = s.string,
+      escape = s.accent,
+      number = s.number,
+      constant = s.constant,
+      boolean = s.keyword,
+      key = s.focus,
+      tag = s.tag,
+      comment = s.comment,
+      doc = s.comment,
+      operator = s.operator,
+      punct = s.punct,
+      directive = s.attention,
+      attribute = s.tag,
+      builtin = s.accent,
+      heading = s.info,
+      macro = s.attention,
+      label = s.tag,
+      regex = s.string,
+      property = s.focus,
+    }
+  end
+  hl("CrayonKeyword", { fg = syn.keyword, bold = true })
+  hl("CrayonKeywordControl", { fg = syn.keyword, bold = true })
+  hl("CrayonType", { fg = syn.type })
+  hl("CrayonFunction", { fg = syn.func })
+  hl("CrayonMethod", { fg = syn.func })
+  hl("CrayonString", { fg = syn.string })
+  hl("CrayonEscape", { fg = syn.escape })
+  hl("CrayonNumber", { fg = syn.number })
+  hl("CrayonConstant", { fg = syn.constant })
+  hl("CrayonBoolean", { fg = syn.boolean })
+  hl("CrayonKey", { fg = syn.key })
+  hl("CrayonTag", { fg = syn.tag })
+  hl("CrayonComment", { fg = syn.comment, italic = true })
+  hl("CrayonDoc", { fg = syn.doc, italic = true })
+  hl("CrayonOperator", { fg = syn.operator })
+  hl("CrayonPunct", { fg = syn.punct })
+  hl("CrayonDirective", { fg = syn.directive })
+  hl("CrayonPreproc", { fg = syn.directive })
+  hl("CrayonAttribute", { fg = syn.attribute })
+  hl("CrayonBuiltin", { fg = syn.builtin })
+  hl("CrayonHeading", { fg = syn.heading, bold = true })
+  hl("CrayonMacro", { fg = syn.macro })
+  hl("CrayonLabel", { fg = syn.label })
+  hl("CrayonRegex", { fg = syn.regex })
+  hl("CrayonProperty", { fg = syn.property })
   hl("CrayonVariable", { fg = s.fg })
-  hl("CrayonNamespace", { fg = s.operator })
+  hl("CrayonNamespace", { fg = syn.operator })
   hl("CrayonLink", { fg = s.accent, underline = true })
 
   hl("CrayonDiffAdd", { fg = s.success, bg = s.add_bg })
