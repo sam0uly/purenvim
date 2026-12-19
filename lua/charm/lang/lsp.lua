@@ -718,6 +718,51 @@ function M.hover()
       return
     end
 
+    -- Compact markdown: remove empty fence rows (preserving code block tracking),
+    -- collapse consecutive blank lines, and strip blank padding around `---` rules.
+    local compact = {}
+    local code_rows = {}
+    local code_lang = nil
+    local in_code = false
+    for _, raw_l in ipairs(md_lines) do
+      local trimmed = vim.trim(raw_l)
+      if trimmed:match("^```") then
+        if not in_code then
+          in_code = true
+          local lang = trimmed:match("^```([%w_%-%+%.]+)")
+          if lang and not code_lang then
+            code_lang = lang
+          end
+        else
+          in_code = false
+        end
+      elseif in_code then
+        compact[#compact + 1] = raw_l
+        code_rows[#compact] = true
+      elseif trimmed == "---" or trimmed == "***" or trimmed == "___" then
+        while #compact > 0 and vim.trim(compact[#compact]) == "" do
+          table.remove(compact)
+        end
+        if #compact > 0 and compact[#compact] ~= "---" then
+          compact[#compact + 1] = "---"
+        end
+      elseif trimmed == "" then
+        if #compact > 0 and vim.trim(compact[#compact]) ~= "" and compact[#compact] ~= "---" then
+          compact[#compact + 1] = ""
+        end
+      else
+        compact[#compact + 1] = raw_l
+      end
+    end
+    while #compact > 0 and (vim.trim(compact[#compact]) == "" or compact[#compact] == "---") do
+      table.remove(compact)
+    end
+
+    if #compact == 0 then
+      require("charm.ui.notify").info("no documentation for " .. (symbol ~= "" and symbol or "symbol"))
+      return
+    end
+
     vim.schedule(function()
       if not vim.api.nvim_win_is_valid(src_win) then
         return
@@ -726,21 +771,31 @@ function M.hover()
 
       local max_w = math.min(76, math.max(36, vim.o.columns - 8))
       local longest = 28
-      for _, l in ipairs(md_lines) do
-        longest = math.max(longest, util.display_width(l) + 4)
+      for _, l in ipairs(compact) do
+        -- Measure visible width (without hidden markdown link URLs)
+        local visible = l:gsub("%[([^%]]+)%]%([^%)]+%)", "%1"):gsub("`", "")
+        longest = math.max(longest, util.display_width(visible) + 4)
       end
       local width = math.min(max_w, math.max(34, longest))
-      local content_h = math.min(math.max(3, #md_lines), math.min(20, math.max(6, vim.o.lines - 8)))
 
-      -- Real buffer lines: line 0 title + line 1 blank + content + blank + hints
-      local lines = { "", "" }
-      for _, l in ipairs(md_lines) do
+      -- Compute exact wrapped visual height so there are zero dead empty rows
+      local inner_w = math.max(20, width - 2)
+      local visual_content_h = 0
+      for _, l in ipairs(compact) do
+        local visible = l:gsub("%[([^%]]+)%]%([^%)]+%)", "%1"):gsub("`", "")
+        local w = util.display_width(visible)
+        visual_content_h = visual_content_h + math.max(1, math.ceil(w / inner_w))
+      end
+
+      -- Tight buffer layout: line 0 title + compact content + last line hints
+      local lines = { "" }
+      for _, l in ipairs(compact) do
         lines[#lines + 1] = " " .. l
       end
       lines[#lines + 1] = ""
-      lines[#lines + 1] = ""
 
-      local total_h = math.min(#lines, content_h + 4)
+      local max_h = math.min(20, math.max(6, vim.o.lines - 8))
+      local total_h = math.min(max_h, math.max(3, visual_content_h + 2))
       local buf = vim.api.nvim_create_buf(false, true)
       vim.bo[buf].buftype = "nofile"
       vim.bo[buf].bufhidden = "wipe"
@@ -783,12 +838,36 @@ function M.hover()
       vim.wo[win].conceallevel = 2
       vim.wo[win].cursorline = false
 
-      pcall(vim.treesitter.start, buf, "markdown")
       pcall(function()
         require("charm.tools.glow").render_buf(buf, { force = true })
       end)
 
       local hns = vim.api.nvim_create_namespace("charm_lsp_hover")
+      -- Style compacted code signature lines with subtle code surface + Crayon syntax
+      local code_entries = {}
+      for i = 1, #compact do
+        if code_rows[i] then
+          pcall(vim.api.nvim_buf_set_extmark, buf, hns, i, 0, {
+            line_hl_group = "CharmGlowCode",
+            hl_eol = true,
+            priority = 40,
+          })
+          code_entries[#code_entries + 1] = {
+            l0 = i,
+            col_offset = 1,
+            code = compact[i],
+            kind = "ctx",
+          }
+        end
+      end
+      if #code_entries > 0 then
+        local ok_c, crayon = pcall(require, "charm.lang.crayon")
+        if ok_c and type(crayon.apply_diff_highlights) == "function" then
+          local fake_name = code_lang and ("hover." .. code_lang) or vim.api.nvim_buf_get_name(bufnr)
+          crayon.apply_diff_highlights(buf, hns, fake_name, code_entries, { priority = 120 })
+        end
+      end
+
       float.render_line_chunks(buf, hns, 0, float.title(title, width, client_name))
       float.render_line_chunks(buf, hns, #lines - 1, float.hints({
         { "K", "focus" },
