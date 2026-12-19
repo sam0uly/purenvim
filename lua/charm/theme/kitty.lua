@@ -712,6 +712,39 @@ local function schedule_retransmit(force_mode_redraw)
   end)
 end
 
+local PROBE_ID = 99999
+local probe_uploaded = false
+local last_probe_ms = 0
+
+local function upload_probe()
+  if not M.supported() then
+    return
+  end
+  -- 1x1 transparent RGBA pixel (never displayed; used solely to detect terminal graphics resets without blinking)
+  ui_send(string.format("\27_Ga=t,f=32,s=1,v=1,i=%d,q=2;AAAAAA==\27\\", PROBE_ID))
+  probe_uploaded = true
+end
+
+local function probe_terminal_graphics()
+  if not M.supported() then
+    return
+  end
+  if next(transmitted) == nil and next(dyn_meta) == nil then
+    return
+  end
+  local now = vim.uv.now()
+  if now - last_probe_ms < 400 then
+    return
+  end
+  last_probe_ms = now
+  if not probe_uploaded then
+    upload_probe()
+    return
+  end
+  -- q=1: completely silent on OK (zero blink, zero re-upload!), only replies ENOENT if images were cleared
+  ui_send(string.format("\27_Ga=p,U=1,i=%d,p=1,c=1,r=1,q=1\27\\", PROBE_ID))
+end
+
 local function on_return_activity()
   if not M.supported() then
     return
@@ -719,10 +752,8 @@ local function on_return_activity()
   local now = vim.uv.now()
   local idle_gap = now - last_activity_ms
   last_activity_ms = now
-  -- When returning after >= 1.5s away (workspace/tab/pane switch in tmux, tuios, rex
-  -- where FocusGained may not fire), immediately re-transmit all active icons & images.
-  if idle_gap >= 1500 and (now - last_retransmit_ms) >= 1500 then
-    schedule_retransmit(true)
+  if idle_gap >= 1000 then
+    probe_terminal_graphics()
   end
 end
 
@@ -731,17 +762,32 @@ local group = vim.api.nvim_create_augroup("charm_kitty_graphics", { clear = true
 vim.api.nvim_create_autocmd("UIEnter", {
   group = group,
   callback = function()
+    upload_probe()
     M.pretransmit_all()
   end,
 })
 
 if util.has_ui() then
+  upload_probe()
   M.pretransmit_all()
 end
+
+vim.api.nvim_create_autocmd("TermResponse", {
+  group = group,
+  callback = function(ev)
+    local seq = ev and ev.data and ev.data.sequence or ""
+    if type(seq) == "string" and seq:find("i=" .. tostring(PROBE_ID), 1, true) and seq:find("ENOENT", 1, true) then
+      upload_probe()
+      schedule_retransmit(true)
+    end
+  end,
+})
 
 vim.api.nvim_create_autocmd({ "FocusGained", "VimResume", "VimResized" }, {
   group = group,
   callback = function()
+    -- On explicit focus/resume, retransmit directly (also handles multiplexers that swallow TermResponse)
+    upload_probe()
     schedule_retransmit(true)
   end,
 })
@@ -751,53 +797,97 @@ vim.api.nvim_create_autocmd({ "CursorMoved", "WinEnter", "BufEnter", "TabEnter" 
   callback = on_return_activity,
 })
 
--- Periodic lightweight keep-alive re-transmit when running inside a multiplexer
--- (tmux / tuios / rex) where workspace switches don't notify Neovim at all.
-local keepalive_timer = nil
-local function start_multiplexer_keepalive()
-  if keepalive_timer or not M.supported() then
+-- Exact multiplexer visibility-transition watcher (tuios / tmux):
+-- Polls async every 600ms; does NOTHING while visible (zero blink!) and fires
+-- a single one-shot retransmit the instant the user switches back from another
+-- workspace, window, or session.
+local mux_watcher_started = false
+local function start_mux_probe()
+  if mux_watcher_started or not M.supported() then
     return
   end
-  local in_mux = (vim.env.TMUX and vim.env.TMUX ~= "")
-    or (vim.env.ZELLIJ and vim.env.ZELLIJ ~= "")
-    or (vim.env.TUIOS and vim.env.TUIOS ~= "")
-    or (vim.env.REX and vim.env.REX ~= "")
-    or ((vim.env.TERM or ""):find("tmux", 1, true) ~= nil)
-    or ((vim.env.TERM or ""):find("screen", 1, true) ~= nil)
-  -- Always run a gentle 3s keepalive when any Kitty images are active, since
-  -- modern multiplexers (tuios.dev, rex) don't always set a recognizable env var.
-  local interval = in_mux and 2000 or 3500
+  local in_tuios = (vim.env.TUIOS_ENV and vim.env.TUIOS_ENV ~= "") and vim.fn.executable("tuios") == 1
+  local in_tmux = (vim.env.TMUX and vim.env.TMUX ~= "") and vim.fn.executable("tmux") == 1
+  if not in_tuios and not in_tmux then
+    return
+  end
+  mux_watcher_started = true
+
+  local was_visible = true
+  local busy = false
   local t = vim.uv.new_timer()
   if not t then
     return
   end
-  keepalive_timer = t
-  t:start(interval, interval, function()
+
+  local function on_visibility(visible)
+    if visible and not was_visible then
+      was_visible = true
+      if next(transmitted) ~= nil or next(dyn_meta) ~= nil then
+        upload_probe()
+        schedule_retransmit(true)
+      end
+    elseif not visible then
+      was_visible = false
+    end
+  end
+
+  t:start(400, 400, function()
+    if busy then
+      return
+    end
     vim.schedule(function()
-      if not M.supported() then
+      if busy or not M.supported() then
         return
       end
-      if next(transmitted) == nil and next(dyn_meta) == nil then
-        return
-      end
-      -- Silently re-send compact t=f placement metadata without disturbing cursor/mode
-      for _, entry in pairs(transmitted) do
-        if entry.png_path and png_ready(entry.png_path) then
-          local seq = string.format("\27_Ga=T,f=100,t=f,U=1,i=%d,c=2,r=1,q=2;%s\27\\", entry.id, b64(entry.png_path))
-          ui_send(seq)
+      busy = true
+      if in_tuios then
+        vim.system({ "tuios", "whoami", "--json" }, { text = true }, function(res)
+          vim.schedule(function()
+            busy = false
+            if res.code ~= 0 or not res.stdout or res.stdout == "" then
+              return
+            end
+            local ok_j, data = pcall(vim.json.decode, res.stdout)
+            if not ok_j or type(data) ~= "table" then
+              return
+            end
+            local same_ws = (data.workspace ~= nil and data.workspace == data.current_workspace)
+            local focused = (data.focused_window_id == nil) or (data.focused_window_id == data.window_id)
+            local session_active = false
+            if type(data.clients) == "table" and data.session then
+              for _, c in ipairs(data.clients) do
+                if type(c) == "table" and c.session == data.session then
+                  session_active = true
+                  break
+                end
+              end
+            else
+              session_active = true
+            end
+            on_visibility(same_ws and session_active and focused)
+          end)
+        end)
+      elseif in_tmux then
+        local args = { "tmux", "display-message" }
+        if vim.env.TMUX_PANE and vim.env.TMUX_PANE ~= "" then
+          args[#args + 1] = "-t"
+          args[#args + 1] = vim.env.TMUX_PANE
         end
-      end
-      for id, meta in pairs(dyn_meta) do
-        if meta.png_path and vim.fn.filereadable(meta.png_path) == 1 then
-          local seq = string.format(
-            "\27_Ga=T,f=100,t=f,U=1,i=%d,c=%d,r=%d,q=2;%s\27\\",
-            id,
-            meta.cols,
-            meta.rows,
-            b64(meta.png_path)
-          )
-          ui_send(seq)
-        end
+        args[#args + 1] = "-p"
+        args[#args + 1] = "#{window_active}:#{session_attached}"
+        vim.system(args, { text = true }, function(res)
+          vim.schedule(function()
+            busy = false
+            if res.code ~= 0 or not res.stdout then
+              return
+            end
+            local trimmed = vim.trim(res.stdout)
+            on_visibility(trimmed == "1:1")
+          end)
+        end)
+      else
+        busy = false
       end
     end)
   end)
@@ -805,10 +895,10 @@ end
 
 vim.api.nvim_create_autocmd("UIEnter", {
   group = group,
-  callback = start_multiplexer_keepalive,
+  callback = start_mux_probe,
 })
 if util.has_ui() then
-  start_multiplexer_keepalive()
+  start_mux_probe()
 end
 
 vim.keymap.set("n", "<C-l>", function()
