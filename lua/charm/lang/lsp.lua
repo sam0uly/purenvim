@@ -162,15 +162,19 @@ local function build_servers()
       settings = {
         ["rust-analyzer"] = {
           cargo = {
-            allFeatures = true,
-            loadOutDirsFromCheck = true,
+            allTargets = false,
             buildScripts = {
               enable = true,
+              rebuildOnSave = false,
             },
           },
-          checkOnSave = true,
+          checkOnSave = false,
           check = {
-            command = "clippy",
+            workspace = false,
+            allTargets = false,
+          },
+          cachePriming = {
+            enable = false,
           },
           diagnostics = {
             enable = true,
