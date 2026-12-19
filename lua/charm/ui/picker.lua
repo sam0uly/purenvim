@@ -890,10 +890,60 @@ local function bind(self)
       end
     elseif pos.winid == self.win then
       -- keep focus in input
-    elseif pos.winid ~= self.preview_win then
+    elseif self.preview_win and pos.winid == self.preview_win and vim.api.nvim_win_is_valid(self.preview_win) then
+      vim.cmd("stopinsert")
+      vim.api.nvim_set_current_win(self.preview_win)
+      local max_l = vim.api.nvim_buf_line_count(self.preview_buf)
+      local target_l = math.max(1, math.min(max_l, pos.line or 1))
+      local target_c = math.max(0, (pos.column or 1) - 1)
+      pcall(vim.api.nvim_win_set_cursor, self.preview_win, { target_l, target_c })
+    else
       self:close(nil)
     end
   end)
+
+  if self.preview_buf and vim.api.nvim_buf_is_valid(self.preview_buf) then
+    local popts = { buffer = self.preview_buf, nowait = true, silent = true }
+    local function focus_input()
+      if self.win and vim.api.nvim_win_is_valid(self.win) then
+        vim.api.nvim_set_current_win(self.win)
+        vim.cmd("startinsert!")
+      end
+    end
+    vim.keymap.set("n", "q", function() self:close(nil) end, popts)
+    vim.keymap.set("n", "<Esc>", function() self:close(nil) end, popts)
+    vim.keymap.set("n", "<C-c>", function() self:close(nil) end, popts)
+    vim.keymap.set("n", "<C-h>", focus_input, popts)
+    vim.keymap.set("n", "<Tab>", focus_input, popts)
+    vim.keymap.set("n", "i", focus_input, popts)
+    vim.keymap.set("n", "<CR>", accept("edit"), popts)
+    vim.keymap.set("n", "<PageDown>", function() self:scroll_preview(12) end, popts)
+    vim.keymap.set("n", "<PageUp>", function() self:scroll_preview(-12) end, popts)
+    vim.keymap.set("n", "<ScrollWheelDown>", function() self:scroll_preview(4) end, popts)
+    vim.keymap.set("n", "<ScrollWheelUp>", function() self:scroll_preview(-4) end, popts)
+    vim.keymap.set("n", "<LeftMouse>", function()
+      local pos = vim.fn.getmousepos()
+      if pos.winid == self.preview_win then
+        local max_l = vim.api.nvim_buf_line_count(self.preview_buf)
+        local target_l = math.max(1, math.min(max_l, pos.line or 1))
+        local target_c = math.max(0, (pos.column or 1) - 1)
+        pcall(vim.api.nvim_win_set_cursor, self.preview_win, { target_l, target_c })
+      elseif pos.winid == self.frame_win then
+        local visible_rows = get_visible_rows()
+        if pos.line >= 5 and pos.line <= 4 + visible_rows then
+          local idx = (self.scroll_offset or 1) + (pos.line - 5)
+          if idx >= 1 and idx <= #self.filtered then
+            self.cursor = idx
+            accept("edit")()
+          end
+        end
+      elseif pos.winid == self.win then
+        focus_input()
+      else
+        self:close(nil)
+      end
+    end, popts)
+  end
 
   map({ "i", "n" }, "<ScrollWheelDown>", function()
     local pos = vim.fn.getmousepos()
@@ -1162,7 +1212,7 @@ function M.open(opts)
       chrome = false,
       border = "rounded",
       enter = false,
-      focusable = false,
+      focusable = true,
       modifiable = false,
       filetype = "charm_preview",
       zindex = 60,

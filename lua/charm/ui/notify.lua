@@ -218,8 +218,22 @@ function M.view_history()
       return lines, "text"
     end,
     on_select = function(item)
-      vim.fn.setreg("+", item.entry.msg)
-      M.ok("yanked notification")
+      local h = item.entry
+      local spec = KINDS[h.kind] or KINDS.info
+      local lines = {
+        "[" .. spec.word .. "]  " .. os.date("%Y-%m-%d %H:%M:%S", h.time),
+        string.rep("─", 56),
+        "",
+      }
+      for _, line in ipairs(vim.split(h.msg, "\n", { plain = true })) do
+        lines[#lines + 1] = line
+      end
+      vim.fn.setreg("+", h.msg)
+      require("charm.ui.modal").viewer({
+        title = "Notification · " .. spec.word,
+        lines = lines,
+        filetype = "text",
+      })
     end,
   })
 end
